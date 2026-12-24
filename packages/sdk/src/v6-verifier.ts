@@ -13,7 +13,7 @@
  * (`verifier_phonemes`, `verifier_holds`, `verifier_quality`), and `evaluateV6Gate`.
  */
 
-import { confusionClass, ctcNll, evaluateV6Gate, defaultV6GateConfig } from "@tilawa/core";
+import { confusionClass, ctcNll, evaluateV6Gate, defaultV6GateConfig, fatihaMeta } from "@tilawa/core";
 import type { ReferenceIndex, V6DecisionClass, V6GateConfig, V6GateFeatures, V6GateResult } from "@tilawa/core";
 import type { InferenceBackend } from "./model.js";
 import type { RunningCmvnBuffer } from "./v6-cmvn.js";
@@ -502,16 +502,11 @@ export function createV6Verifier(manifest: V6VerifierManifest, backend: Inferenc
     return dedupeIdSeqs(out, maxCands);
   };
 
-  /** Encode Surah 1 Ayah 1 (Basmalah) phoneme IDs if present in the reference index. */
-  const basmalahIdsOf = (index: ReferenceIndex): number[] => {
-    const ids: number[] = [];
-    for (let i = 0; i < Math.min(8, index.words.length); i++) {
-      const w = index.words[i];
-      if (w.surah !== 1 || w.ayah !== 1) break;
-      ids.push(...encode(index.phonemes.slice(w.start, w.end)));
-    }
-    return ids;
-  };
+  /** The basmala's phoneme IDs: 1:1, or the reference's own when no ayah is the basmala. */
+  const basmalahIdsOf = (index: ReferenceIndex): number[] => encode(fatihaMeta(index).basmala);
+  /** A basmala may be said before the first word of a surah: not at-Tawba, nor al-Fatiha when it is its first ayah. */
+  const basmalahBefore = (index: ReferenceIndex, w: ReferenceIndex["words"][number] | undefined): boolean =>
+    Boolean(w) && w!.ayah === 1 && w!.word === 1 && w!.surah !== 9 && (w!.surah !== 1 || Boolean(index.basmala));
 
   return {
     manifest,
@@ -657,8 +652,7 @@ export function createV6Verifier(manifest: V6VerifierManifest, backend: Inferenc
         });
         if (!leftCands.length || !rightCands.length) return [];
         const targetW = index.words[span.wi];
-        const allowBasmalah =
-          Boolean(targetW) && targetW.ayah === 1 && targetW.word === 1 && targetW.surah !== 1 && targetW.surah !== 9;
+        const allowBasmalah = basmalahBefore(index, targetW);
         const basmalahIds = allowBasmalah ? basmalahIdsOf(index) : [];
 
         // Multi-word restart protection: build local ±3 word phrase sequences in the same ayah so a
@@ -926,8 +920,7 @@ export function createV6Verifier(manifest: V6VerifierManifest, backend: Inferenc
         if (!leftCands.length || !rightCands.length) return [];
 
         const targetW = index.words[span.wi];
-        const allowBasmalah =
-          Boolean(targetW) && targetW.ayah === 1 && targetW.word === 1 && targetW.surah !== 1 && targetW.surah !== 9;
+        const allowBasmalah = basmalahBefore(index, targetW);
         const basmalahIds = allowBasmalah ? basmalahIdsOf(index) : [];
 
         // Multi-word restart protection inside the same ayah (2–3 word phrase restart before `wi`)

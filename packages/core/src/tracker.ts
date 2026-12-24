@@ -640,7 +640,7 @@ export function createTracker(index: ReferenceIndex, options: TrackerOptions = {
   const phraseList = options.phrases ? [
     ...options.phrases.phrases.map((phrase) => ({ ...phrase, p: normalizePhonemesForReference(phrase.p, index) })),
     // A declared al-Fatiha from 1:1 starts with the basmala as its own first ayah, not a phrase to skip.
-    ...(passage && passage.from === 0 ? [] : [{ name: "basmala", text: "", p: basmala }]),
+    ...(passage && passage.from === 0 && !index.basmala ? [] : [{ name: "basmala", text: "", p: basmala }]),
   ] : [];
   /** The latest phonemes, with the local search's cost for each and its state before each, for phrase detection. */
   let heard = "";
@@ -828,7 +828,7 @@ export function createTracker(index: ReferenceIndex, options: TrackerOptions = {
 
   const priorBonus = (m: Match): number => {
     const first = index.words[firstWord(m)];
-    const opening = first.word === 1 && (first.ayah === 1 || (first.surah === 1 && first.ayah === 2));
+    const opening = first.word === 1 && (first.ayah === 1 || first.start === fatihaAyah2);
     const nextSurah = afterBasmala && opening && first.ayah === 1 && first.surah === afterBasmala.from.surah + 1 ? MAX_PRIOR_BONUS : 0;
     const openingBonus = (surahStart && opening ? MAX_PRIOR_BONUS : 0) + nextSurah;
     // Only once the span reaches "rabbi": "al-hamdu lillahi" alone is also how 6:1, 18:1, 34:1 and 35:1 open.
@@ -1987,7 +1987,7 @@ export function createTracker(index: ReferenceIndex, options: TrackerOptions = {
     return w && w.end > w.start ? w.start : -1;
   })();
   /** Phrases a reciter may say before the passage; a passage that opens al-Fatiha opens with the basmala itself. */
-  const openingPhrases = declaredOffset === fatihaAyah1 ? phraseList.filter((ph) => ph.name !== "basmala") : phraseList;
+  const openingPhrases = declaredOffset === fatihaAyah1 && !index.basmala ? phraseList.filter((ph) => ph.name !== "basmala") : phraseList;
   /** The longest of those phrases: a finished phrase can set at most this much speech aside. */
   const longestPhrase = Math.max(0, ...openingPhrases.map((ph) => ph.p.length));
   /** refinements.declaredStart: the opening of the declared passage's first ayah, which is no rival of its own. */

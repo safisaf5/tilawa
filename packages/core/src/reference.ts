@@ -7,6 +7,8 @@ export interface ReferenceAsset {
   profile: Record<string, unknown>;
   inventory: { id: string; tokens: string };
   ayahs: { s: number; a: number; w: string[]; p: string; o: number[]; iso: string[] }[];
+  /** See `ReferenceAssetV6.basmala`. */
+  basmala?: string;
 }
 
 /** Explicit reference capabilities so modern features never depend on a `|` CTC boundary token. */
@@ -62,6 +64,11 @@ export interface ReferenceAssetV6 {
     s: number; a: number; w: string[]; p: string; o: number[];
     iso: string[][]; waqf: string[][]; wm: number[]; we: string; holds: HoldsStrings;
   }[];
+  /**
+   * The basmala's phonemes, for a reading that does not count it as 1:1 (the Madani count: Warsh, Qalun) or a reference
+   * without al-Fatiha. 1:1 is then al-hamdu li-llah. Left out, 1:1 is the basmala.
+   */
+  basmala?: string;
   /** Dictionary-indexed lossless packed representation (identical semantics to `ayahs`, ~72.6% smaller). */
   dict?: PackedV6Word[];
   packedAyahs?: [number, number, number[], string?][];
@@ -145,6 +152,8 @@ export interface ReferenceIndex {
   holds?: HoldsStrings;
   /** Explicit feature capability flags. */
   capabilities?: ReferenceCapabilities;
+  /** The basmala's phonemes when no ayah of the reference is the basmala (`ReferenceAssetV6.basmala`). */
+  basmala?: string;
   /** Allophone-to-base folding map (`ɫ->ل`, `ʀ->ر`, `Q->ق`, ...) for whole-Quran tracking equivalence. */
   baseFold?: Readonly<Record<string, string>>;
 }
@@ -226,7 +235,7 @@ export function loadReferenceIndex(asset: ReferenceAsset | ReferenceAssetV6): Re
     offset += p.length;
   }
 
-  return finish(asset.version, asset.inventory.id, asset.inventory.tokens, pParts.join(""), words, { wordForms, isolatedWordForms, wordText });
+  return finish(asset.version, asset.inventory.id, asset.inventory.tokens, pParts.join(""), words, { wordForms, isolatedWordForms, wordText, basmala: asset.basmala });
 }
 
 const isV6 = (a: ReferenceAsset | ReferenceAssetV6): a is ReferenceAssetV6 =>
@@ -350,6 +359,7 @@ function loadV6(asset: ReferenceAssetV6): ReferenceIndex {
     waqfMadd,
     holds,
     capabilities: { ...asset.capabilities },
+    basmala: asset.basmala,
     baseFold: asset.inventory.base_fold ? { ...asset.inventory.base_fold } : undefined,
   });
 }
@@ -596,7 +606,9 @@ export function ayahLayout(index: ReferenceIndex): AyahLayout {
 
 export interface FatihaMeta {
   basmala: string;
+  /** Start of the ayah that is the basmala itself; -1 when the reference gives the basmala apart from its ayahs. */
   ayah1Start: number;
+  /** Start of the ayah after the basmala (al-hamdu li-llah). */
   ayah2Start: number;
   rabbiWord: number;
 }
@@ -608,6 +620,8 @@ export function fatihaMeta(index: ReferenceIndex): FatihaMeta {
   let meta = fatihaCache.get(index);
   if (meta) return meta;
   const words = index.words;
+  /** The ayah that opens with al-hamdu li-llah: 1:2 when the basmala is 1:1. */
+  const hamd = index.basmala ? 1 : 2;
   let f1First = -1;
   let f1Last = -1;
   let ayah2Start = -1;
@@ -615,19 +629,19 @@ export function fatihaMeta(index: ReferenceIndex): FatihaMeta {
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
     if (w.surah === 1) {
-      if (w.ayah === 1) {
-        if (f1First < 0) f1First = i;
-        f1Last = i;
-      } else if (w.ayah === 2) {
+      if (w.ayah === hamd) {
         if (ayah2Start < 0) ayah2Start = w.start;
         if (w.word === 3 && rabbiWord < 0) rabbiWord = i;
+      } else if (w.ayah === 1) {
+        if (f1First < 0) f1First = i;
+        f1Last = i;
       }
-    } else if (f1First >= 0 && ayah2Start >= 0 && rabbiWord >= 0) {
+    } else if (ayah2Start >= 0 && rabbiWord >= 0) {
       break;
     }
   }
   meta = {
-    basmala: f1First >= 0 ? index.phonemes.slice(words[f1First].start, words[f1Last].end) : "",
+    basmala: index.basmala ?? (f1First >= 0 ? index.phonemes.slice(words[f1First].start, words[f1Last].end) : ""),
     ayah1Start: f1First >= 0 ? words[f1First].start : -1,
     ayah2Start,
     rabbiWord,
