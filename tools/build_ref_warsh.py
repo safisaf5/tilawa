@@ -63,6 +63,7 @@ _TWO_HAMZAS = re.compile("(?:[\u0648\u0641]\u064e)?\u0621\u064e\u0627\u0653|(?:\
 # i'ti, u'tumina: a hamzat wasl, then a hamza the Warsh text writes as a yaa or a waw without a sign
 _WASL_THEN_HAMZA = re.compile("\u0671[\u064a\u0648](?=[\u0621-\u064a])")
 LONG_OF = {"a": "ā", "i": "ī", "u": "ū"}
+SHORT_OF = {long: short for short, long in LONG_OF.items()}
 
 
 def _stopped(said: str) -> str:
@@ -202,6 +203,13 @@ class Builder:
                     p = by[i - 1][-1]
                     if p.qalqalah:
                         by[i - 1][-1] = V6Unit(QALQALAH_TO_PLAIN.get(p.code, p.code), p.word_idx, p.gem, p.nasal, p.madd, 0, p.tafkheem)
+            if by[i - 1] and by[i - 1][-1].code == "i" and re.search("[\u064b-\u064d]", words[i - 1].said[-3:]) and words[i].text[0] in "\u0872\u0873\u0878":
+                # A tanween before a hamzat wasl whose verb has a damma: khabithatinu-jtuththat (Nafi'), not -tini-
+                by[i - 1][-1] = V6Unit("u", i - 1)
+            if by[i - 1] and by[i - 1][-1].code in SHORT_OF and re.match("ٱل[\u064e-\u0650]", words[i].said):
+                # yuhyi l-arda: a long vowel is short before the article, also when naql gives its lam a vowel
+                v = by[i - 1][-1]
+                by[i - 1][-1] = V6Unit(SHORT_OF[v.code], v.word_idx)
             if by[i] and _WASL_THEN_HAMZA.match(words[i].said) and by[i][0].code in "يو" and by[i - 1] and by[i - 1][-1].code in LONG_OF:
                 # ya salihu + i'tina: the still hamza is read as the long vowel of the word before
                 v = by[i - 1].pop()
@@ -230,6 +238,9 @@ class Builder:
                 words[1] = WarshWord(raw[1], Aya(sura, 2).get().uthmani_words[0])
         n = len(words)
         by, also = self.units(words, sura, aya, True, count=True)
+        if (sura, aya) == (36, 1):  # ya-sin wal-qur'an: al-Azraq merges the nun into the waw, with ghunna
+            u = by[1][0]
+            by[0], by[1] = by[0][:-1], [V6Unit(u.code, u.word_idx, 1, 1, u.madd, 0, u.tafkheem), *by[1][1:]]
         flat = [V6Unit(u.code, i, u.gem, u.nasal, u.madd, u.qalqalah, u.tafkheem) for i, us in enumerate(by) for u in us]
         p, offsets, holds = assemble_continuous(flat, n)
         waqf: list[list[str]] = []

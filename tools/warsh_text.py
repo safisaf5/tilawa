@@ -43,10 +43,12 @@ _RARE = (
         "\u062c\u064e\u062f\u064e\u0644\u0627\u064e\u06e2 \u0628",
     ),
     ("\u0878\u064e\u0634\u0652\u0647", "\u0870\u0623\u064f\u0634\u0652\u0647"),  # 43:18 a-ushhidu: two hamzas
-    ("\u0625\u0650\u064a\u0652\u0646", "\u0625\u0650\u064a\u06df\u0646"),  # 3:144, 21:34 a-fa-in: a yaa that is not said
-    ("\u0631\u0652\u0654\u062a", "\u0631\u064e\u0623\u0652\u062a"),  # 2:71 fa-ddara'tum
-    # 33:4, 58:2, 65:4: al-la'i, its hamza softened to a yaa
-    ("\u0627\u0644\u065c\u06d2\u0652", WASL + "\u0644" + SHADDA + FATHA + DAGGER + MADDA + "\u064a" + SUKUN),
+    ("\u0631\u0654\u0652\u062a", "\u0631\u064e\u0623\u0652\u062a"),  # 2:71 fa-ddara'tum
+    ("\u0628\u0650\u0623\u064e\u064a\u064e\u064a\u0652\u062f", "\u0628\u0650\u0623\u064e\u064a\u0652\u062f"),  # 51:47 bi-aydin: one of the two yaas is not said
+    # 33:4, 58:2, 65:4 twice: al-la'i, with a softened hamza and no yaa
+    ("\u0644\u065c\u06d2\u0652", "\u0644" + SHADDA + FATHA + DAGGER + MADDA + TATWEEL + HAMZA_ABOVE + KASRA),
+    # 18:37 lakinna huwa: "but I", whose last a is only said at a stop
+    ("\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627 \u0647\u064f\u0648\u064e", "\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627\u06e0 \u0647\u064f\u0648\u064e"),
 )
 
 # Naql between two words: the first ends with the moved vowel (or a tanween), the second opens with a bare Complex alef,
@@ -68,7 +70,7 @@ _NAQL_IN_WORD = re.compile(f"(?<=[{V}])[\u0870\u0872\u0873\u0874]")  # 7:97 awa-
 # After the question's hamza and its fa/ba, the alef is a hamzat wasl: "a-fattakhadhtum", "a-billahi".
 _QUESTION_WASL = re.compile(f"(?<= {FATHA}[\u0628\u0641][{FATHA}{KASRA}])\u0627(?=\u0644|.[{V}]?{SHADDA})")
 # Two hamzas that meet between two words, the second with a fatha: it is read yaa after a kasra, waw after a damma.
-_IBDAL = re.compile(f"(?<=[\u0621\u0623\u0624\u0626{HAMZA_ABOVE}{HAMZA_BELOW}])([{DAMMA}{KASRA}])(\u200f? +)[\u0876\u0887](?={FATHA})")
+_IBDAL = re.compile(f"(?<=[\u0621\u0623\u0624\u0626{HAMZA_ABOVE}{HAMZA_BELOW}])([{DAMMA}{KASRA}])((?:\u0627{SUKUN})?\u200f? +)[\u0876\u0887](?={FATHA})")
 _TWIN_HAMZA = re.compile(f"(?<=[\u0621\u0623\u0624\u0626{HAMZA_ABOVE}{HAMZA_BELOW}])([{V}])( +)\u0627(?!{DAGGER})")
 _DOT_HAMZA = re.compile(f"(?<!\\S)\u0887(?={FATHA}\u0627)")
 
@@ -141,20 +143,22 @@ def _letters(w: str) -> str:
     w = re.sub(f"{TATWEEL}([{V}]){DAGGER}{HAMZA_ABOVE}", TATWEEL + HAMZA_ABOVE + r"\1" + TATWEEL + DAGGER, w)
     w = re.sub(f"{TATWEEL}([{V}]){HAMZA_ABOVE}", TATWEEL + HAMZA_ABOVE + r"\1", w)
     w = re.sub(f"[\u064a\u0649]([{V}]?){HAMZA_ABOVE}", "\u0626\\1", w)
-    w = re.sub(f"\u0648([{V}]){HAMZA_ABOVE}", "\u0624\\1", w)
+    w = re.sub(f"\u0648([{V}]?){HAMZA_ABOVE}", "\u0624\\1", w)
     w = w.replace("\u0623" + MADDA, "\u0621" + FATHA + "\u0627")
     # tanween written on its seat goes on the letter before it
     w = re.sub(f"{FATHA}?([\u0627]){FATHATAN}([{LOW_MEEM}{SMALL_MEEM}]?)", FATHATAN + r"\2\1", w)
     w = re.sub(f"{FATHA}?[\u0649\u064a]{FATHATAN}([{LOW_MEEM}{SMALL_MEEM}]?)$", FATHATAN + r"\1" + ALEF_MAQSURA, w)
     w = re.sub(f"\u064a(?={DAGGER})", ALEF_MAQSURA, w)
     w = re.sub(f"\u064a(?={MADDA}?$)", ALEF_MAQSURA, w)
-    # silent letters
+    w = re.sub(f"\u064a(?={KASRA}$)", ALEF_MAQSURA, w)
+    # silent letters: a waw with a sukun after a damma, a yaa with a sukun after a kasra (tilqa'i, mala'ihi)
+    w = re.sub(f"{KASRA}[\u064a\u0649]{SUKUN}(?=[{LETTER}]|$)", lambda m: KASRA + ("\u064a" + SILENT if m.end() < len(m.string) else ""), w)
     w = w.replace(DAMMA + "\u0648" + SUKUN, DAMMA + "\u0648" + SILENT).replace("\u0627" + SUKUN, "\u0627" + SILENT)
     # hamzat wasl after a prefix: an alef whose next letter has no vowel. An alef before a vowelled letter is a long a
     # (kana, walidun), except in the article after naql ("wal-ardi" is written wa-alef-lam-fatha-alef).
-    w = re.sub(_PREFIX + f"\u0627(?=[{LETTER}](?:[{SHADDA}{SUKUN}]|[{LETTER}{ALEF_MAQSURA}]|$))", r"\1" + WASL, w)
-    w = re.sub(f"^\u062a{FATHA}\u0627(?=\u0644\u0644)", "\u062a" + FATHA + WASL, w)  # ta-llahi
-    w = re.sub(_PREFIX + f"\u0627(?=\u0644[{V}]\u0627(?!{SILENT}))", r"\1" + WASL, w)
+    w = re.sub(_PREFIX + f"\u0627(?=[{LETTER}](?:[{SHADDA}{SUKUN}{SMALL_MEEM}]|[{LETTER}{ALEF_MAQSURA}]|$))", r"\1" + WASL, w)
+    w = re.sub(f"^((?:\u0648{FATHA})?\u062a{FATHA})\u0627(?=\u0644\u0644)", r"\1" + WASL, w)  # ta-llahi, wa-ta-llahi
+    w = re.sub(_PREFIX + f"\u0627(?=\u0644[{V}](?:\u0627(?!{SILENT})|{DAGGER}))", r"\1" + WASL, w)
     w = re.sub(f"^((?:[\u0648\u0641]{FATHA})?)\u0627{DAGGER}", r"\1" + "\u0621" + FATHA + "\u0627", w)
     # al-layl is written with one lam, like the relative pronouns below
     w = re.sub(f"{WASL}\u0644{SHADDA}?{FATHA}?\u064a{SUKUN}\u0644", WASL + "\u0644" + SHADDA + FATHA + "\u064a" + SUKUN + "\u0644", w)

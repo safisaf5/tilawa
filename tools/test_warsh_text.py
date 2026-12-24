@@ -34,6 +34,24 @@ class WarshText(unittest.TestCase):
         (w,) = rewrite(["مُوسٜىٰ"])
         self.assertEqual((w.said, w.taqlil), ("مُوسَىٰ", 1))
 
+    def test_alef_of_the_article_after_a_prefix(self) -> None:
+        self.assertEqual(said("فَالَٰنَ")[0], "فَٱلَٰنَ")  # 2:186 fa-l-ana
+        self.assertEqual(said("فَان\u06e2بِذِ")[0], "فَٱن\u06e2بِذِ")  # 8:59
+
+    def test_oath_by_allah(self) -> None:
+        for word in ("تَاللَّهِ", "وَتَاللَّهِ"):
+            self.assertIn("تَٱلل", said(word)[0])
+
+    def test_yaa_that_is_written_and_not_said(self) -> None:
+        self.assertEqual(said("وَمَلَإِيْهِۦ")[0], "وَمَلَإِي\u06dfهِۦ")
+        self.assertEqual(said("أَفَإِيْن")[0], "أَفَإِي\u06dfن")
+
+    def test_hamza_below_its_waw(self) -> None:
+        self.assertTrue(said("ࡴ۬للُّؤْلُو\u0655\u0650".replace("ؤ", "\u0624"))[0].endswith("\u0624\u0650"))
+
+    def test_lakinna_huwa(self) -> None:
+        self.assertTrue(said("لَّٰكِنَّا".replace("لَّ", "ل\u0651\u064e").replace("نَّ", "ن\u0651\u064e"), "هُوَ")[0].endswith("\u06e0"))
+
     def test_second_of_two_hamzas(self) -> None:
         self.assertEqual(said("أَࢇذَا")[0], "أَءِذَا")
         self.assertEqual(said("جَآءَ".replace("آ", "ا\u0653"), "امْرُنَا")[1], "أَمْرُنَا")
