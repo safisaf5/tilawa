@@ -35,7 +35,9 @@ _TAQLIL = re.compile(f"(?<![{_ALEFS}{FATHA}])({DAGGER}?)\u065c")
 # Spellings that occur once or a few times: (in the text, to read).
 _RARE = (
     ("\u0623\u064e\u064a\u065c", "\u0623\u064e\u0626\u0650"),  # 9:12 a'imma, softened second hamza
-    ("\u0621\u064e\u0876\u0670", "\u0621\u064e\u0627"),  # 7:122, 20:70, 26:48, 43:58: second hamza barely heard
+    # 7:122, 20:70, 26:48 a-amantum and 43:58 a-alihatuna: three hamzas, the second softened and never turned into a long a
+    # (an-Nashr, chapter of two hamzas in one word)
+    ("\u0621\u064e\u0876\u0670", "\u0621\u064e\u0621\u064e\u0627"),
     ("\u0644\u0650\u0627\u064e\u0647\u064e\u0628", "\u0644\u0650\u064a\u064e\u0647\u064e\u0628"),  # 19:18 li-yahaba
     ("\u0870\u06ec\u0644\u0651\u064f\u0627", "\u0644\u0651\u064f"),  # 53:49 'adal-lula
     (  # 43:58 jadalan bal: the small meem of the iqlab is missing in the text

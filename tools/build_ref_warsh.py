@@ -40,7 +40,7 @@ from build_ref_v6 import (  # noqa: E402
 )
 from quran_transcript import Aya, MoshafAttributes  # noqa: E402
 from v6_inventory import MADD_CLASSES, QALQALAH_TO_PLAIN, V6Inventory  # noqa: E402
-from warsh_text import WarshWord, rewrite  # noqa: E402
+from warsh_text import FATHA, SHADDA, WarshWord, rewrite  # noqa: E402
 
 # Surahs that open with separate letters: said as in Hafs, and only read by the phonetizer in the Hafs spelling.
 MUQATTAAT = {2, 3, 7, 10, 11, 12, 13, 14, 15, 19, 20, 26, 27, 28, 29, 30, 31, 32, 36, 38, 40, 41, 42, 43, 44, 45, 46, 50, 68}
@@ -57,7 +57,8 @@ _BOTH_RAA = re.compile("^(?:[وف]َ)?(?:ذِكْرً|سِتْرً|وِزْرً|
 
 
 # a-antum, a-ra'ayta: alef or dagger alef with a madda after the first hamza (or the raa)
-_TWO_HAMZAS = re.compile("(?:[\u0648\u0641]\u064e)?\u0621\u064e\u0627\u0653|(?:\u0623\u064e)?(?:[\u0648\u0641]\u064e)?(?:\u0623\u064e)?\u0631\u064e\u0670\u0653\u064a\u0652")
+# ha-antum, a-alidu (11:71) and a-amintum (67:16) are read the same two ways
+_TWO_HAMZAS = re.compile("(?:[\u0648\u0641]\u064e)?\u0621\u064e\u0627\u0653|\u0647\u064e\u0627\u0653\u0646|\u0621\u064e\u0627(?:\u0644\u0650\u062f\u064f|\u0645\u0650\u0646\u062a)|(?:\u0623\u064e)?(?:[\u0648\u0641]\u064e)?(?:\u0623\u064e)?\u0631\u064e\u0670\u0653\u064a\u0652")
 
 
 # i'ti, u'tumina: a hamzat wasl, then a hamza the Warsh text writes as a yaa or a waw without a sign
@@ -104,10 +105,34 @@ def _raa_is_light(units: list[V6Unit], k: int, said: str) -> bool:
     return True
 
 
-def _lam_weight(units: list[V6Unit], k: int) -> str:
+# 77:32 bi-shararin: the only raa made light by the kasra after it. "All" of Warsh's readers do it (ash-Shatibiyya).
+_SHARAR = re.compile("شَرَر")
+# A last raa after a letter read with taqlil: an-nar, al-abrar.
+_TAQLIL_THEN_RAA = re.compile("\u065c\u0640?[\u0627\u0670]?\u0631[^\u0621-\u064a]*$")
+
+
+def _still_raa_is_light(units: list[V6Unit], k: int, word: WarshWord) -> bool:
+    """A raa without a vowel, inside the word or because the reader stops on it. Light after a kasra; at a stop also after
+    a still yaa, after a kasra and a still letter, and after taqlil (Siraj al-Qari', chapter of the raas)."""
+    before = [u.code for u in units[:k]]
+    after = [u.code for u in units[k + 1:]]
+    if not before or (after and (after[0] in VOWELS or after[0] in HEAVY_NEIGHBOURS)):
+        return False
+    if before[-1] in ("i", "ī"):
+        return not (word.said.startswith("ٱ") and before == ["ء", "i"])
+    if after:
+        return False
+    if before[-1] == "ي" or _SHARAR.search(word.said) or _TAQLIL_THEN_RAA.search(word.text):
+        return True
+    return before[-1] not in VOWELS and before[-1] not in set("صطقTQ") and before[-2:-1] in (["i"], ["ī"])
+
+
+def _lam_weight(units: list[V6Unit], k: int, said: str) -> str:
     """'heavy', 'both' or '': a lam with a fatha after a still or fatha-vowelled sad, taa or zaa is heavy (al-Azraq)."""
     if k + 1 < len(units) and units[k + 1].code not in ("a", "ā"):
         return ""
+    if k + 1 == len(units) and not re.search(f"ل{SHADDA}?{FATHA}{SHADDA}?$", said):
+        return ""  # at a stop, a lam whose vowel is a kasra or a damma stays light: al-fasl
     stopped = k + 1 == len(units)
     codes = [u.code for u in units[:k]]
     if codes and codes[-1] in set("صطظT"):
@@ -127,17 +152,21 @@ def _warsh_weight(units: list[V6Unit], word: WarshWord, stats: Counter[str] | No
     lams = [k for k, u in enumerate(out) if u.code == "ل"]
     for nth, k in enumerate(raas):
         u = out[k]
-        light = _raa_is_light(out, k, word.said) or nth in taqlil_raa
+        light = _raa_is_light(out, k, word.said) or _still_raa_is_light(out, k, word) or nth in taqlil_raa
+        if nth == 0 and _SHARAR.search(word.said):
+            light = True
         if light and u.code == "ʀ":
-            both = bool(_BOTH_RAA.search(word.said)) and nth not in taqlil_raa
+            both = bool(_BOTH_RAA.search(word.said)) and k + 1 < len(out) and nth not in taqlil_raa
             if both:  # heavy first, light accepted
                 also.append((k, "ر"))
             else:
                 out[k] = V6Unit("ر", u.word_idx, u.gem, u.nasal, u.madd, u.qalqalah, 0)
             if stats is not None:
                 stats["raa both" if both else "raa light"] += 1
+        elif u.code == "ʀ" and word.said.startswith("فِرْقٍ"):
+            also.append((k, "ر"))  # 26:63: both are taught
     for k in lams:
-        weight = _lam_weight(out, k)
+        weight = _lam_weight(out, k, word.said)
         if not weight:
             continue
         u = out[k]
@@ -152,7 +181,7 @@ def _warsh_weight(units: list[V6Unit], word: WarshWord, stats: Counter[str] | No
     if _TWO_HAMZAS.match(word.said):
         # Two hamzas in one word: the second as a long a, or softened. Both are recited from al-Azraq.
         k = next((k for k, u in enumerate(out) if u.code == "ā"), -1)
-        if k > 0 and (out[k - 1].code == "ء" or out[k - 1].code in "رʀ"):
+        if k > 0 and out[k - 1].code in "ءرʀه":
             also.append((k, "aءa"))
     return out, also
 
