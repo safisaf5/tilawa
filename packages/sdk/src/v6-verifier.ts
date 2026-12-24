@@ -380,14 +380,15 @@ export function createV6Verifier(manifest: V6VerifierManifest, backend: Inferenc
       if (s && !out.includes(s)) out.push(s);
     };
     const iso = index.isolatedWordForms?.[wi];
+    // A hamzat wasl comes back with its vowel ("ءa" + lḥamdu). After naql (Warsh) the vowel is already there and only the
+    // hamza comes back ("ء" + aʿūdhu); no word of the Hafs reference opens on a vowel.
     const hamzaPrefix =
-      isPhraseStart &&
-      iso &&
-      iso.length >= 2 &&
-      iso[0] === "ء" &&
-      SHORT_VOWELS.has(iso[1]) &&
-      !base.startsWith("ء")
-        ? iso.slice(0, 2)
+      isPhraseStart && iso && iso.length >= 2 && iso[0] === "ء" && !base.startsWith("ء")
+        ? base[0] === iso[1]
+          ? "ء"
+          : SHORT_VOWELS.has(iso[1])
+            ? iso.slice(0, 2)
+            : ""
         : "";
     if (isWaqf === true) {
       const wq = index.waqfForms?.[wi];
