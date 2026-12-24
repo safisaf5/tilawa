@@ -50,7 +50,7 @@ const MIN_CROP_10MS = 16;
 const MAX_CROP_10MS = 380;
 const CROP_PAD_10MS = 6;
 const DEFAULT_SHIFT_10MS = 8;
-const GEM_SPAN_PAD_20MS = 4;
+const HOLD_SPAN_PAD_20MS = 4;
 const MAX_DROP_GAP_20MS = 20; // 400 ms or less between consonants to avoid scoring interruptions
 const DROP_VOWEL_LOGP = -2.5; // a peak above ~8% is enough to veto a deletion
 const MIN_LOCAL_DROP_LLR = 2; // require local support even when the early head is very confident
@@ -58,9 +58,23 @@ const MIN_LOCAL_DROP_LLR = 2; // require local support even when the early head 
 /** Nats by which a word with one consonant replaced must beat the word as written. */
 const WAW_FA_NEED = 5;
 const ATTESTED_SWAP_NEED = 9;
+/**
+ * A letter replaced or left out, outside the readings above. So many spellings are tried that one can beat a badly cut
+ * word without being what was said. So it must win by `LETTER_NEED` nats, read cleanly (cost `LETTER_FIT` at most), and
+ * the tracker's early head, which hears the word separately, must prefer it too, by `LETTER_EARLY`. A letter left out
+ * takes its vowel with it, and hurried or badly cut speech loses a syllable too: that needs `LEFT_OUT_NEED`.
+ */
+const LETTER_NEED = 8;
+const LEFT_OUT_NEED = 15;
+const LETTER_FIT = 10;
+const LETTER_EARLY = 3;
+/** The glide a vowel runs into without a seam. */
+const GLIDE_AFTER: Record<string, string> = { i: "ي", I: "ي", u: "و", U: "و" };
 
 const CONSONANTS = [..."ءبتثجحخدذرزسشصضطظعغفقكلمنهوي"];
 const SHORT_VOWELS = new Set(["a", "i", "u"]);
+/** The consonant a final short vowel glides into without a seam. */
+const GLIDE_OF: Record<string, string> = { u: "و", i: "ي" };
 const ALL_VOWELS = new Set(["a", "i", "u", "A", "I", "U"]);
 const NASALS = new Set(["ن", "م", "ں"]);
 const QALQALAH_LETTERS = new Set(["ق", "ط", "ب", "ج", "د"]);
@@ -242,6 +256,55 @@ function consonantSwaps(index: ReferenceIndex, word: string): ConsonantSwap[] {
   return swaps;
 }
 
+/** The two forms of ن, so a doubled letter is known across an assimilation. */
+const plain = (ch: string) => (ch === "ں" ? "ن" : ch);
+
+/**
+ * One consonant of `word` replaced by any other, or left out with its vowel, that the audio spells better than the word
+ * as written. `nll` prices a spelling among the neighbours the crop holds, `peak` is a letter's best log-probability in
+ * the crop, and `agrees` says whether a spelling stands as a mistake. Before a pause the crop can end inside the last
+ * syllable: its consonant is not judged, nor is the one before it called left out. Nor is a letter at either end of the
+ * word, one beside its like, where one spike can stand for both, or one that blends into the vowel before it: a hamza,
+ * or a glide after its own. When the word opens the take, the recording can have started inside it: no letter of it is
+ * called left out.
+ */
+function letterSlip(
+  word: string,
+  alone: string,
+  opensTake: boolean,
+  pausedAfter: boolean,
+  need: number,
+  leftOutNeed: number,
+  nll: (spelling: string) => number,
+  peak: (letter: string) => number,
+  agrees: (spelling: string) => boolean,
+): { llr: number; observed: string } | null {
+  const written = nll(word);
+  if (!Number.isFinite(written) || written < need) return null;
+  const at = [...word].flatMap((ch, i) => (ALL_VOWELS.has(ch) ? [] : [i]));
+  const heard = CONSONANTS.filter((letter) => peak(letter) >= -LETTER_FIT);
+  let best: { llr: number; observed: string } | null = null;
+  const consider = (observed: string, needed: number) => {
+    const cost = nll(observed), llr = written - cost;
+    if (cost <= LETTER_FIT && llr >= needed && llr > (best?.llr ?? 0) && agrees(observed)) best = { llr, observed };
+  };
+  at.forEach((i, n) => {
+    const ch = word[i], last = n === at.length - 1;
+    if (!CONSONANTS.includes(ch) || (last && pausedAfter)) return;
+    if ([at[n - 1], at[n + 1]].some((k) => k !== undefined && plain(word[k]) === ch)) return;
+    const before = word.slice(0, i), after = word.slice(i + 1);
+    for (const letter of heard) {
+      // Said on its own, the word may have this letter, where its edge no longer merges with a neighbour.
+      if (letter === ch || confusionClass(ch, letter) || alone[i] === letter || alone[i - word.length + alone.length] === letter) continue;
+      consider(before + letter + after, need);
+    }
+    const blends = ch === "ء" || ch === GLIDE_AFTER[word[i - 1]];
+    const inner = !opensTake && n > 0 && n < at.length - (pausedAfter ? 2 : 1);
+    if (inner && !blends && ALL_VOWELS.has(after[0])) consider(before + after.slice(1), leftOutNeed);
+  });
+  return best;
+}
+
 /** Creates a runtime-neutral Tilawa v5 LocalWordMicroscope verifier over any ONNX `InferenceBackend`. */
 export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBackend): WordVerifier {
   const charToId = new Map<string, number>();
@@ -272,7 +335,8 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
       const curText = wordText(index, site.wi);
       if (!curText.length) return [];
       const prevText = site.prevWi !== null ? wordText(index, site.prevWi) : "";
-      const nextText = site.nextWi !== null ? wordText(index, site.nextWi) : "";
+      // Only the phones the crop holds: aligning the rest of the next word would push this word off its audio.
+      const nextText = site.nextWi !== null ? wordText(index, site.nextWi).slice(0, site.nextPhones) : "";
       const ids = encodeWord(prevText + curText + nextText);
       if (!ids || !ids.length) return [];
 
@@ -322,6 +386,8 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         if (!obsCh) continue;
         const errClass = confusionClass(ch, obsCh);
         if (!errClass) continue;
+        // A final u running into a و (مَرَضٌ وَّ), or i into a ي, sounds as long as the long vowel.
+        if (errClass === "vowel_length" && ci === curText.length - 1 && index.phonemes[wordInfo.end] === GLIDE_OF[ch]) continue;
         const need = cfg.slipNeed ?? (errClass === "short_vowel" ? 6.0 : 6.8);
         if (llr < need) continue;
         const candidateWord = curText.slice(0, ci) + obsCh + curText.slice(ci + 1);
@@ -376,6 +442,33 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
           bestSlip = { llr, errorClass: "consonant_other", observed: swap.word };
         }
       }
+      // Any other consonant replaced, or one left out: what was said need not be a word of the reference.
+      const { earlyGain } = site, letterNeed = cfg.slipNeed ?? LETTER_NEED;
+      if (!bestSlip && earlyGain && (!cfg.classes || cfg.classes.includes("consonant_other"))) {
+        const row = (t: number) => logProbs.subarray(t * VOCAB_SIZE, (t + 1) * VOCAB_SIZE);
+        const price = (before: string, word: string, after: string) => ctcNll(row, encodeWord(before + word + after)!, 0, t20);
+        // The crop can hold only part of the neighbours: keep the part that suits the word as written best.
+        let before = prevText, after = nextText, written = ctcNll(row, ids, 0, t20);
+        const trim = (pre: string, post: string) => {
+          const cost = price(pre, curText, post);
+          if (cost < written) (written = cost), (before = pre), (after = post);
+        };
+        if (written >= letterNeed) {
+          for (let n = nextText.length - 1; n >= 0; n--) trim(prevText, nextText.slice(0, n));
+          for (let n = 1; n <= prevText.length; n++) trim(prevText.slice(n), after);
+        }
+        const peak = (letter: string) => {
+          let p = -Infinity;
+          for (let t = 0, id = charToId.get(letter)!; t < t20; t++) p = Math.max(p, logProbs[t * VOCAB_SIZE + id]);
+          return p;
+        };
+        const slip = letterSlip(
+          curText, index.isolatedWordForms?.[site.wi] ?? curText, site.opensTake === true, site.boundary.pausedAfter,
+          letterNeed, cfg.slipNeed ?? LEFT_OUT_NEED, (word) => price(before, word, after), peak,
+          (word) => !site.isExactForm(word) && (earlyGain(word) ?? 0) >= LETTER_EARLY,
+        );
+        if (slip) bestSlip = { llr: slip.llr, errorClass: "consonant_other", observed: slip.observed };
+      }
       if (bestSlip) {
         results.push({
           wi: site.wi,
@@ -396,6 +489,8 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
       const aux = index.aux;
       if (!aux) return results;
       const artBelow = cfg.articulatoryBelow ?? 0.20;
+      // A held nasal peaks near 1 somewhere in its span, so a peak under one half means it was more likely not held.
+      const heldBelow = cfg.articulatoryBelow ?? 0.5;
 
       for (let ci = 0; ci < curText.length; ci++) {
         const ch = curText[ci];
@@ -404,21 +499,23 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         const a20 = Math.max(0, Math.min(t20 - 1, a20Raw));
         const b20 = Math.max(a20 + 1, Math.min(t20, b20Raw));
         const nF = b20 - a20;
+        // The evidence can peak beside the CTC spike: a held consonant sounds before its release, a qalqalah bounces
+        // after its letter. Split blank gaps at the midpoint so the neighboring sound cannot supply the evidence.
+        const k = curStart + ci;
+        const left = k > 0 ? Math.floor((a20 + spans[k - 1][1]) / 2) : 0;
+        const right = k + 1 < spans.length ? Math.ceil((b20 + spans[k + 1][0]) / 2) : t20;
+        const start = Math.max(left, a20 - HOLD_SPAN_PAD_20MS);
+        const end = Math.min(right, b20 + HOLD_SPAN_PAD_20MS);
+        const peak = (probAt: (t: number) => number) => {
+          let p = 0;
+          for (let t = start; t < end; t++) p = Math.max(p, probAt(t));
+          return p;
+        };
 
         if (gemLogits && !ALL_VOWELS.has(ch) && aux.gem[refPos] === "1") {
           // Cross-word assimilation only applies when the words are joined.
           const pausedIdgham = ci === 0 && site.boundary.pausedBefore && index.isolatedWordForms?.[site.wi]?.startsWith(ch);
-          const k = curStart + ci;
-          // A held consonant can peak beside its CTC spike. Split blank gaps at the
-          // midpoint so the neighboring sound cannot supply the evidence.
-          const left = k > 0 ? Math.floor((a20 + spans[k - 1][1]) / 2) : 0;
-          const right = k + 1 < spans.length ? Math.ceil((b20 + spans[k + 1][0]) / 2) : t20;
-          const start = Math.max(left, a20 - GEM_SPAN_PAD_20MS);
-          const end = Math.min(right, b20 + GEM_SPAN_PAD_20MS);
-          let pGem = 0;
-          for (let t = start; t < end; t++) {
-            pGem = Math.max(pGem, sigmoid(gemLogits[t * 2 + 1] - gemLogits[t * 2]));
-          }
+          const pGem = peak(t => sigmoid(gemLogits[t * 2 + 1] - gemLogits[t * 2]));
           // Long holds and word boundaries need stronger evidence of an omission.
           const gemBelow = cfg.gemProbBelow ?? (ci > 0 && end - start <= 5 ? 0.12 : 0.005);
           if (!pausedIdgham && pGem < gemBelow) {
@@ -440,10 +537,12 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         if (tafLogits && (ch === "ر" || ch === "ل")) {
           const expectedTaf = effectiveArticulatoryClass(index, "tafkheem", site.wi, refPos, site.boundary);
           const rawTaf = Number(aux.tafkheem[refPos]);
+          const heavyAt = (t: number) => softmax3At(tafLogits, t)[2];
+          const peakHeavy = peak(heavyAt);
           let sumHeavy = 0;
-          for (let t = a20; t < b20; t++) sumHeavy += softmax3At(tafLogits, t)[2];
+          for (let t = a20; t < b20; t++) sumHeavy += heavyAt(t);
           const pHeavy = sumHeavy / nF;
-          if (expectedTaf === 2 && pHeavy < artBelow) {
+          if (expectedTaf === 2 && peakHeavy < artBelow) {
             results.push({
               wi: site.wi,
               occurrence: site.occurrence,
@@ -452,7 +551,7 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
                 errorClass: "tafkheem",
                 state: judgeState,
                 confidence: site.confidence,
-                score: 1 - pHeavy,
+                score: 1 - peakHeavy,
                 expected: ARTICULATORY_CLASSES.tafkheem[2],
                 observed: ARTICULATORY_CLASSES.tafkheem[0],
               },
@@ -478,10 +577,8 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         if (ghLogits && NASALS.has(ch)) {
           const expectedGh = effectiveArticulatoryClass(index, "ghunna", site.wi, refPos, site.boundary);
           if (expectedGh === 2) {
-            let sumHeld = 0;
-            for (let t = a20; t < b20; t++) sumHeld += softmax3At(ghLogits, t)[2];
-            const pHeld = sumHeld / nF;
-            if (pHeld < artBelow) {
+            const pHeld = peak(t => softmax3At(ghLogits, t)[2]);
+            if (pHeld < heldBelow) {
               results.push({
                 wi: site.wi,
                 occurrence: site.occurrence,
@@ -503,9 +600,7 @@ export function createWordVerifier(spec: WordVerifierSpec, backend: InferenceBac
         if (qalLogits && QALQALAH_LETTERS.has(ch)) {
           const expectedQal = effectiveArticulatoryClass(index, "qalqalah", site.wi, refPos, site.boundary);
           if (expectedQal === 1 || expectedQal === 2) {
-            let sumPresent = 0;
-            for (let t = a20; t < b20; t++) sumPresent += 1 - softmax3At(qalLogits, t)[0];
-            const pQal = sumPresent / nF;
+            const pQal = peak(t => 1 - softmax3At(qalLogits, t)[0]);
             if (pQal < Math.min(artBelow, 0.18)) {
               results.push({
                 wi: site.wi,

@@ -221,6 +221,43 @@ describe("the checker's Pronunciation Mode", () => {
     expect(recite(1, "memorization")).toEqual([]);
   });
 
+  it("gives a note the strength of its evidence, except a madd, and never a memorization mistake", () => {
+    const [slip] = run(qafKaf, { mode: "pronunciation" });
+    expect(slip.score).toBeGreaterThanOrEqual(5); // a log-likelihood ratio past `slipNeed`
+    const heavy = (p: number) => (n: number) => ({ startFrame: 0, nFrames: n, conf: Array(n).fill(0.95), tafkheem: rows3(n, [1 - p, 0, p]) });
+    const notes = (p: number) => run([], { mode: "pronunciation" }, heavy(p));
+    expect(notes(0.05).length).toBeGreaterThan(0);
+    for (const e of notes(0.05)) expect(e.score).toBeCloseTo(0.95, 6);
+    for (const e of notes(0.15)) expect(e.score).toBeCloseTo(0.85, 6);
+
+    const [madd] = recite(2, "pronunciation");
+    expect(madd.madd).toBeDefined();
+    expect(madd).not.toHaveProperty("score");
+
+    const wrong: Edit[] = [{ kind: "del", at: find(w(2, 255, 9)).start - base, count: text(w(2, 255, 9)).length }, { kind: "ins", at: find(w(2, 255, 9)).start - base, text: text(w(108, 1, 3)) }];
+    const mistakes = run(wrong, { mode: "pronunciation" });
+    expect(mistakes.map((e) => e.errorClass)).toContain("wrong_word");
+    for (const e of mistakes) expect(e).not.toHaveProperty("score");
+  });
+
+  it("passes the word verifier's score on, and changes nothing else in the event", () => {
+    const judge = (score: number) => {
+      const checker = createChecker(i3, { mode: "pronunciation", externalPronunciationVerifier: true });
+      return checker.applyPronunciationJudgments([{
+        wi: i3.words.indexOf(find(qayyum)), occurrence: 1, siteKey: "w",
+        judgment: { errorClass: "short_vowel", state: "confirmed", confidence: 0.9, score, expected: "a", observed: "u" },
+      }])[0];
+    };
+    const { score, ...rest } = judge(7.25);
+    expect(score).toBe(7.25);
+    expect(rest).toEqual({
+      type: "checker", v: 1, id: "2:255:7#1", timeMs: 0, state: "confirmed", errorClass: "short_vowel", location: qayyum,
+      expected: "a", observed: "u", confidence: 0.9, occurrence: 1,
+    });
+    // Infinity has no JSON form.
+    expect(judge(Infinity)).toEqual(rest);
+  });
+
   it("filters pronunciation findings when classes is specified", () => {
     expect(recite(2, "pronunciation", { classes: ["short_vowel"] })).toEqual([]);
     expect(recite(2, "pronunciation", { classes: ["madd_natural"] }).map((e) => e.errorClass)).toEqual(["madd_natural"]);
@@ -494,6 +531,67 @@ describe("the checker's Pronunciation Mode", () => {
     expect(effectiveArticulatoryClass(i3, "ghunna", midFinalWi, midRefPos, { pausedBefore: false, pausedAfter: true })).toBeNull();
   });
 
+  it("applies the stopping rules to ghunna, tafkheem and qalqalah inside an ayah", () => {
+    const joined = { pausedBefore: false, pausedAfter: false };
+    const stopped = { pausedBefore: false, pausedAfter: true };
+    const classAt = (head: "tafkheem" | "ghunna" | "qalqalah", at: [number, number, number], ch: string, boundary: { pausedBefore: boolean; pausedAfter: boolean; waslVowel?: string }) => {
+      const wi = i3.words.findIndex((x) => x.surah === at[0] && x.ayah === at[1] && x.word === at[2]);
+      const { start, end } = i3.words[wi];
+      return effectiveArticulatoryClass(i3, head, wi, start + i3.phonemes.slice(start, end).lastIndexOf(ch), boundary);
+    };
+
+    // 67:3:6 مَّا: doubled only by joining طِبَاقًا, so starting on it leaves a plain meem.
+    expect(classAt("ghunna", [67, 3, 6], "م", joined)).toBe(2);
+    expect(classAt("ghunna", [67, 3, 6], "م", { pausedBefore: true, pausedAfter: false })).toBeNull();
+    // 2:8:2 ٱلنَّاسِ has its own shadda: still held after a pause.
+    expect(classAt("ghunna", [2, 8, 2], "ن", { pausedBefore: true, pausedAfter: false })).toBe(2);
+
+    // 2:54:17 خَيْرٌ: heavy joined, light at a stop. 2:45:2 بِٱلصَّبْرِ: the reverse.
+    expect(classAt("tafkheem", [2, 54, 17], "ر", joined)).toBe(2);
+    expect(classAt("tafkheem", [2, 54, 17], "ر", stopped)).toBeNull();
+    expect(classAt("tafkheem", [2, 45, 2], "ر", joined)).toBeNull();
+    expect(classAt("tafkheem", [2, 45, 2], "ر", stopped)).toBe(2);
+    // Stopping with the vowel pronounced is not a sukun.
+    expect(classAt("tafkheem", [2, 45, 2], "ر", { ...stopped, waslVowel: "i" })).toBeNull();
+
+    // 2:2:2 ٱلْكِتَـٰبُ: qalqalah kubra only at a stop.
+    expect(classAt("qalqalah", [2, 2, 2], "ب", joined)).toBeNull();
+    expect(classAt("qalqalah", [2, 2, 2], "ب", stopped)).toBe(2);
+    expect(classAt("qalqalah", [2, 2, 2], "ب", { ...stopped, waslVowel: "u" })).toBeNull();
+
+    // End to end, 800 ms of silence after 2:2:2 and no qalqalah: judged when the word ends on ب, not when its vowel is heard.
+    const stopAfterKitab = (dropVowel: boolean) => {
+      const from = w(2, 2, 1), wordEnd = find(w(2, 2, 2)).end - find(from).start;
+      return reciteTimed(
+        from,
+        w(2, 2, 7),
+        (basePhones) => {
+          const out: DecodedPhoneme[] = [];
+          let t = 0;
+          basePhones.forEach((p, idx) => {
+            if (idx === wordEnd) t += 20;
+            if (dropVowel && idx === wordEnd - 1) return;
+            out.push({ ...p, start: t, end: t });
+            t += 2;
+          });
+          return out;
+        },
+        (n20, phones) => {
+          const next = phones.findIndex((p, i) => i > 0 && p.start - phones[i - 1].end > 15);
+          const from20 = 2 * (phones[next - 1].end + 1), to20 = 2 * phones[next].start;
+          const speechState: number[] = [];
+          for (let f = 0; f < n20; f++) speechState.push(...(f >= from20 && f < to20 ? [0.95, 0.05, 0] : [0.02, 0.98, 0]));
+          return { startFrame: 0, nFrames: n20, conf: Array(n20).fill(0.95), qalqalah: rows3(n20, [0.95, 0.03, 0.02]), speechState };
+        },
+        { classes: ["qalqalah"] },
+      ).filter((e) => e.location.word === 2);
+    };
+    expect(stopAfterKitab(true)).toEqual([
+      expect.objectContaining({ state: "confirmed", errorClass: "qalqalah", location: w(2, 2, 2), expected: "kubra", observed: "none" }),
+    ]);
+    expect(stopAfterKitab(false)).toEqual([]);
+  });
+
   it("spans across inserted tokens on qalqalah sughra and judges passage-final qalqalah kubra on end()", () => {
     // 50:8:1 تَبْصِرَةً (sughra قلقلة on ب at index 2) with an inserted duplicate ب carrying the sughra peak.
     const pFrom = w(50, 8, 1), pTo = w(50, 8, 2);
@@ -602,6 +700,36 @@ describe("the checker's Pronunciation Mode", () => {
       { classes: ["qalqalah"] },
     );
     expect(joined51).toEqual([]);
+  });
+
+  it("reads an ayah-final ra after a kasra or a yaa as light at a stop, and keeps every other class", () => {
+    const stopped = { pausedBefore: false, pausedAfter: true };
+    const joined = { pausedBefore: false, pausedAfter: false };
+    const finalRa = (surah: number, ayah: number, boundary: { pausedBefore: boolean; pausedAfter: boolean; waslVowel?: string }) => {
+      const wi = i3.words.findLastIndex((x) => x.surah === surah && x.ayah === ayah);
+      return effectiveArticulatoryClass(i3, "tafkheem", wi, i3.words[wi].end - 1, boundary);
+    };
+
+    // مُّسْتَمِرّ, مُّسْتَقِرّ and حَرِير: `ref-v3` marks these six heavy.
+    for (const [surah, ayah] of [[54, 2], [54, 3], [54, 19], [54, 38], [22, 23], [35, 33]]) {
+      expect(finalRa(surah, ayah, stopped), `${surah}:${ayah}`).toBeNull();
+    }
+    // Joined, or stopped on with its damma pronounced, the ra of 54:2 مُّسْتَمِرٌّ is heavy.
+    expect(finalRa(54, 2, joined)).toBe(2);
+    expect(finalRa(54, 2, { ...stopped, waslVowel: "u" })).toBe(2);
+    // Heavy at a stop after a fatha, a damma or an alif: 54:1 ٱلْقَمَرُ, 103:2 خُسْرٍ, 102:1 ٱلتَّكَاثُرُ, 3:191 ٱلنَّارِ.
+    for (const [surah, ayah] of [[54, 1], [103, 2], [102, 1], [3, 191]]) {
+      expect(finalRa(surah, ayah, stopped), `${surah}:${ayah}`).toBe(2);
+    }
+
+    // The rule only changes those six: every other ayah-final ra keeps its reference class at a stop.
+    const changed = i3.words.flatMap((x, wi) => {
+      const next = i3.words[wi + 1];
+      if ((next && next.surah === x.surah && next.ayah === x.ayah) || i3.phonemes[x.end - 1] !== "ر") return [];
+      const raw = Number(i3.aux!.tafkheem[x.end - 1]) || null;
+      return finalRa(x.surah, x.ayah, stopped) === raw ? [] : [`${x.surah}:${x.ayah}`];
+    });
+    expect(changed).toEqual(["22:23", "35:33", "54:2", "54:3", "54:19", "54:38"]);
   });
 
   it("applies mid-ayah waqfMadd (wm) only when stopped, downgrades joined ayah-final aarid to tabii, and never downgrades earlier obligatory madds", () => {

@@ -135,22 +135,29 @@ describe("v5 LocalWordMicroscope verifier", () => {
 
   const runWordCase = async (opts: {
     word: string;
+    /** Phones of the next word inside the crop, at the last `spikes`. */
+    heardNext?: string;
     gemAux: string;
     t20: number;
     spikes: number[];
     gemByFrame: Record<number, number>;
     isolatedWordForms?: string[];
+    /** Log-probability of every letter not spoken in a frame. */
+    floor?: number;
     pausedBefore?: boolean;
     cfg?: PronunciationConfig;
     site?: Partial<CompletedPronunciationWord>;
     spoken?: string;
     otherWords?: string[];
+    /** One tajweed head: its `ref-v3` classes, and P(the rule's sound) by frame (0.002 elsewhere). */
+    head?: { name: "tafkheem" | "ghunna" | "qalqalah"; aux: string; byFrame: Record<number, number> };
   }) => {
     const vocab = 38;
-    const lp = new Float32Array(opts.t20 * vocab).fill(-12);
+    const lp = new Float32Array(opts.t20 * vocab).fill(opts.floor ?? -12);
     for (let t = 0; t < opts.t20; t++) lp[t * vocab] = -0.1;
-    for (let i = 0; i < opts.word.length; i++) {
-      const ch = opts.spoken?.[i] ?? opts.word[i];
+    const inCrop = opts.word + (opts.heardNext ?? "");
+    for (let i = 0; i < inCrop.length; i++) {
+      const ch = opts.spoken?.[i] ?? inCrop[i];
       if (ch === "-") continue;
       const id = TOKENS.indexOf(ch) + 1;
       const t = opts.spikes[i];
@@ -164,12 +171,19 @@ describe("v5 LocalWordMicroscope verifier", () => {
       gem[t * 2] = 0;
       gem[t * 2 + 1] = logit;
     }
+    const { head } = opts;
+    const rule = new Float32Array(opts.t20 * 3);
+    for (let t = 0; t < opts.t20; t++) {
+      const p = head?.byFrame[t] ?? 0.002;
+      rule.set([Math.log(1 - p), -30, Math.log(p)], t * 3);
+    }
     const fakeBackend: InferenceBackend = {
       name: "fake-v5-gem",
       async run() {
         return {
           log_probs: { type: "float32", data: lp, dims: [1, opts.t20, vocab] },
           gem_logits: { type: "float32", data: gem, dims: [1, opts.t20, 2] },
+          ...(head && { [`${head.name}_logits`]: { type: "float32" as const, data: rule, dims: [1, opts.t20, 3] } }),
           lengths_20ms: { type: "int64", data: BigInt64Array.from([BigInt(opts.t20)]), dims: [1] },
         };
       },
@@ -199,7 +213,7 @@ describe("v5 LocalWordMicroscope verifier", () => {
       phonemes,
       words,
       ...(opts.isolatedWordForms ? { isolatedWordForms: opts.isolatedWordForms } : {}),
-      aux: { gem: opts.gemAux, tafkheem: zeros, ghunna: zeros, qalqalah: zeros, madd: zeros },
+      aux: { gem: opts.gemAux, tafkheem: zeros, ghunna: zeros, qalqalah: zeros, madd: zeros, ...(head && { [head.name]: head.aux }) },
     } as unknown as ReferenceIndex;
     const site: CompletedPronunciationWord = {
       wi: 0,
@@ -216,6 +230,17 @@ describe("v5 LocalWordMicroscope verifier", () => {
     const res = await verifier.verifyWord({ ...site, ...opts.site }, (a, b) => rawFbank.subarray(0, (b - a) * 80), 40, index, opts.cfg ?? {});
     return res;
   };
+
+  it("doesn't judge the length of a final short vowel that runs into its own glide", async () => {
+    // 22:53 مَّرَضٌۭ وَٱلْقَاسِيَةِ, joined: the u runs into the و.
+    const marad = { word: "مaرaضu", spoken: "مaرaضU", gemAux: "0".repeat(20), t20: 20, spikes: [1, 3, 5, 7, 9, 11], gemByFrame: {} };
+    expect(await runWordCase({ ...marad, otherWords: ["وaلقAسiيaتi"] })).toEqual([]);
+    expect((await runWordCase({ ...marad, otherWords: ["لaهuم"] })).map(r => r.judgment)).toMatchObject([
+      { errorClass: "vowel_length", expected: "مaرaضu", observed: "مaرaضU" },
+    ]);
+    // Another vowel there is still wrong.
+    expect((await runWordCase({ ...marad, spoken: "مaرaضi", otherWords: ["وaلقAسiيaتi"] })).map(r => r.judgment.errorClass)).toEqual(["short_vowel"]);
+  });
 
   describe("an omitted internal short vowel", () => {
     const site = { internalVowelDrops: [{ position: 3, llr: 5 }] };
@@ -249,6 +274,56 @@ describe("v5 LocalWordMicroscope verifier", () => {
     });
   });
 
+  describe("a letter replaced or left out, whatever word that makes", () => {
+    const site = { earlyGain: () => 5 };
+    const katab = { word: "كaتaبa", gemAux: "000000", spikes: [1, 4, 7, 10, 13, 16], t20: 20, gemByFrame: {}, site };
+    const heard = async (o: Partial<Parameters<typeof runWordCase>[0]>) => (await runWordCase({ ...katab, ...o })).map(r => [r.judgment.errorClass, r.judgment.observed, r.judgment.state]);
+
+    it("reports a consonant replaced by one far from it, first letter included", async () => {
+      expect(await heard({ spoken: "كaلaبa" })).toEqual([["consonant_other", "كaلaبa", "confirmed"]]);
+      expect(await heard({ spoken: "رaتaبa" })).toEqual([["consonant_other", "رaتaبa", "confirmed"]]);
+    });
+
+    it("reports a consonant left out with its vowel, on stronger evidence and unless the word opens the take", async () => {
+      expect(await heard({ spoken: "كa--بa" })).toEqual([["consonant_other", "كaبa", "confirmed"]]);
+      expect(await heard({ spoken: "كa--بa", site: { ...site, opensTake: true } })).toEqual([]);
+      expect(await heard({ spoken: "كa--بa", floor: -6 })).toEqual([]);
+      expect(await heard({ spoken: "كa--بa", floor: -6, cfg: { slipNeed: 8 } })).toEqual([["consonant_other", "كaبa", "confirmed"]]);
+    });
+
+    it("needs the early head to agree, and to be there", async () => {
+      for (const spoken of ["كaلaبa", "كa--بa"]) {
+        for (const other of [{ earlyGain: undefined }, { earlyGain: () => 2 }, { earlyGain: () => null }, { isExactForm: () => true }]) {
+          expect(await heard({ spoken, site: { ...site, ...other } })).toEqual([]);
+        }
+      }
+    });
+
+    it("says nothing of the word as written, nor of a crop no spelling explains", async () => {
+      expect(await heard({ spoken: "كaتaبa" })).toEqual([]);
+      expect(await heard({ spoken: "كaلa--" })).toEqual([]);
+    });
+
+    it("does not judge the last letter before a pause, a letter beside its like, a hamza or a glide", async () => {
+      const paused = { ...site, boundary: { pausedBefore: false, pausedAfter: true } };
+      expect(await heard({ spoken: "كaتaلa", site: paused })).toEqual([]);
+      expect(await heard({ spoken: "كa--بa", site: paused })).toEqual([]);
+      expect(await heard({ word: "كaبaبa", spoken: "كa--بa" })).toEqual([]);
+      expect(await heard({ word: "كaءaبa", spoken: "كa--بa" })).toEqual([]);
+      expect(await heard({ word: "كiيaبa", spoken: "كi--بa" })).toEqual([]);
+    });
+
+    it("reads the word beside neighbours the crop holds only in part", async () => {
+      const out = await heard({ spoken: "كaلaبa", otherWords: ["مiنهuم"], gemAux: "000000000000", site: { ...site, nextWi: 1 } });
+      expect(out).toEqual([["consonant_other", "كaلaبa", "confirmed"]]);
+    });
+
+    it("honors the selected classes and thresholds", async () => {
+      expect(await heard({ spoken: "كaلaبa", cfg: { classes: ["short_vowel"] } })).toEqual([]);
+      expect(await heard({ spoken: "كaلaبa", cfg: { slipNeed: 50 } })).toEqual([]);
+    });
+  });
+
   describe("a consonant outside the makharij table", () => {
     const waw = { word: "وaلA", spoken: "فaلA", gemAux: "0000", spikes: [2, 5, 8, 11], t20: 14, gemByFrame: {} };
 
@@ -278,6 +353,17 @@ describe("v5 LocalWordMicroscope verifier", () => {
       expect(await runWordCase({ ...waw, cfg: { classes: ["short_vowel"] } })).toEqual([]);
       expect(await runWordCase({ ...waw, cfg: { slipNeed: 50 } })).toEqual([]);
     });
+  });
+
+  it("reads a word at its own frames when the crop holds only the start of the next word", async () => {
+    // 102:7 ثُمَّ لَتَرَوُنَّهَا, queued once the first three phones of لَتَرَوُنَّهَا were heard. The م is held up to its release at frame 9.
+    const thumma = {
+      word: "ثuمa", gemAux: "0010", t20: 18, spikes: [1, 3, 9, 11, 13, 15, 17], heardNext: "لaت", otherWords: ["لaتaرaوuنaهA"],
+      site: { nextWi: 1, nextPhones: 3 },
+    };
+    const held = { 6: 0.9, 7: 0.95, 8: 0.95, 9: 0.9 };
+    expect(await runWordCase({ ...thumma, gemByFrame: held })).toEqual([]);
+    expect((await runWordCase({ ...thumma, gemByFrame: {} })).map(r => r.judgment.errorClass)).toEqual(["missing_shadda"]);
   });
 
   it("requires stronger evidence of omission on long holds and at word boundaries", async () => {
@@ -318,6 +404,39 @@ describe("v5 LocalWordMicroscope verifier", () => {
     expect(dropped).toHaveLength(1);
     expect(dropped[0].judgment.state).toBe("confirmed");
     expect(dropped[0].judgment.score).toBeCloseTo(0.998, 3);
+  });
+
+  describe("tajweed evidence beside the CTC spike", () => {
+    // إِنَّ holds the ن before its release, يَقْطَعُ bounces the ق after it, ٱلْمُقَرَّبُونَ trills the ر around it.
+    const cases = [
+      { rule: "ghunna", word: "ءiنa", aux: "0020", spikes: [2, 4, 12, 15], beside: { 8: 0.6, 9: 0.9, 10: 0.95, 11: 0.5, 12: 0.05 }, neighbor: { 4: 0.9, 15: 0.9 } },
+      { rule: "qalqalah", word: "يaقطaعu", aux: "0010000", spikes: [1, 3, 5, 12, 14, 16, 18], beside: { 7: 0.4, 8: 0.95 }, neighbor: { 3: 0.9, 12: 0.9 } },
+      { rule: "tafkheem", word: "قaرaب", aux: "00200", spikes: [1, 3, 11, 13, 15], beside: { 8: 0.9, 9: 0.7, 10: 0.4 }, neighbor: { 3: 0.9, 13: 0.9 } },
+    ] as const;
+
+    it.each(cases)("hears the $rule around the letter, and its absence", async ({ rule, word, aux, spikes, beside, neighbor }) => {
+      const say = (byFrame: Record<number, number>) =>
+        runWordCase({ word, gemAux: "0".repeat(word.length), t20: 20, spikes: [...spikes], gemByFrame: {}, head: { name: rule, aux, byFrame } });
+      expect(await say(beside)).toEqual([]);
+      expect((await say({})).map(r => r.judgment)).toMatchObject([{ errorClass: rule, state: "confirmed" }]);
+      // The same sound on the neighboring letters is not evidence for this one.
+      expect((await say(neighbor)).map(r => r.judgment.errorClass)).toEqual([rule]);
+    });
+
+    it("reports a nasal whose hold never gets past one half, unless a threshold is set", async () => {
+      const say = (peak: number, cfg?: { articulatoryBelow: number }) =>
+        runWordCase({ word: "ءiنa", gemAux: "0000", t20: 20, spikes: [2, 4, 12, 15], gemByFrame: {}, head: { name: "ghunna", aux: "0020", byFrame: { 9: peak } }, cfg });
+      expect((await say(0.4)).map(r => r.judgment)).toMatchObject([{ errorClass: "ghunna", state: "confirmed" }]);
+      expect(await say(0.6)).toEqual([]);
+      expect(await say(0.4, { articulatoryBelow: 0.2 })).toEqual([]);
+    });
+
+    it("still needs the light ra to sound heavy at its own spike before reporting it", async () => {
+      const say = (byFrame: Record<number, number>) =>
+        runWordCase({ word: "قaرiب", gemAux: "00000", t20: 20, spikes: [1, 3, 11, 13, 15], gemByFrame: {}, head: { name: "tafkheem", aux: "00000", byFrame } });
+      expect(await say({ 9: 0.98, 10: 0.5, 11: 0.1 })).toEqual([]);
+      expect((await say({ 11: 0.98 })).map(r => r.judgment)).toMatchObject([{ errorClass: "tafkheem", expected: "moraqaq", observed: "mofakham" }]);
+    });
   });
 
   it("preserves explicit gemProbBelow thresholds over the local gemination peak", async () => {

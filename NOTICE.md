@@ -6,6 +6,10 @@ This repository's code is MIT-licensed (`LICENSE`). The notices below cover the 
 
 The engine (`packages/tilawa-core/src/engine/`, `packages/tilawa-core/src/runtime/`) is copied from the research engine in this repository (`packages/core/`, `packages/sdk/`) at a pinned commit, unmodified apart from import paths, and released here under this repository's MIT licence. `packages/tilawa-core/src/engine/SOURCE.json` records the source commit and file hashes.
 
+### Score helper
+
+`scoreRecitation` (`packages/tilawa-core/src/score.ts`) is adapted from [Mr70da/tilawati](https://github.com/Mr70da/tilawati) (`src/engine/score.ts`, MIT, Copyright (c) 2026 Mr70da), with two scoring rules from [Tilawi/quran-asr](https://github.com/Tilawi/quran-asr) (`src/judge.ts`, MIT, Copyright (c) 2025-2026 Muhammed Durakovic).
+
 ### Design credit: Quran Lab
 
 The 38-symbol phoneme alphabet (`tilawa-atomic-v3`), the output-head layout of the v2 and v3 models, and the two-score confirmation rule in `packages/core/src/gating.ts` were informed by the public description in Quran Lab's TajweedFormer V4 model card. No Quran Lab code, weights, audio, labels or model outputs were used to train the v2, v3 or v5 models; their training data is listed below and in the [model card](docs/model-card.md).
@@ -37,6 +41,7 @@ The 1.0 listener models (`spliced-clean`, `spliced-clean-lite`) and their refere
 - **quran-transcript** (`obadx/quran-transcript`, 0.6.4), licensed **MIT**: the phonemization behind `assets/ref-v3.json`, `assets/ref-v2.json` and `assets/phrases-v1.json`.
 - **k2-fsa icefall** (`k2-fsa/icefall`), licensed **Apache-2.0**: the streaming Zipformer architecture, training recipe and ONNX export. The full tier is initialised from icefall's LibriSpeech streaming Zipformer.
 - **Tanzil** (tanzil.net): the Uthmani Quran text the reference is derived from. Tanzil's terms ask that the text be reproduced verbatim, with Tanzil credited as its source and a link to tanzil.net.
+- **quran.sh** (`smashah/quran.sh`), licensed **MIT**, Copyright (c) 2026 smashah: the approach and FFmpeg arguments of the Node microphone helper (`packages/tilawa-core/src/node-microphone.ts`).
 - **ONNX Runtime** (`microsoft/onnxruntime`, MIT): inference. It is a peer dependency, installed by the app.
 
 ## Web demo and lab pages (not part of `@tilawa/core`)

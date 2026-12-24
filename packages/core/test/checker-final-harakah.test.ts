@@ -28,6 +28,39 @@ function run(from: WordRef, to: WordRef, said: Edit[], mode: "memorization" | "p
   return events.filter((e) => e.state === "confirmed").map((e) => `${e.errorClass} ${e.location.ayah}:${e.location.word} ${e.observed ?? ""}`.trim());
 }
 
+describe("words queued for the V5 word verifier", () => {
+  it("wait for their own audio when the basmala comes before the passage", () => {
+    // بِسْمِ ٱللَّهِ ٱلرَّحْمَـٰنِ ٱلرَّحِيمِ, then the declared 112:1 قُلْ هُوَ ٱللَّهُ أَحَدٌ, one phone at a time.
+    const from = ref(112, 1, 1), to = ref(112, 1, 4);
+    const checker = createChecker(idx, { passage: { from, to }, mode: "pronunciation", externalPronunciationVerifier: true });
+    const heard: { p: string; at: number }[] = [];
+    const crops: [string, string][] = [];
+    const drain = () => {
+      for (const s of checker.drainPronunciationWords()) {
+        const inCrop = heard.filter((h) => h.at >= s.cropStartFrame40 && h.at < s.cropEndFrame40).map((h) => h.p).join("");
+        crops.push([idx.phonemes.slice(idx.words[s.wi].start, idx.words[s.wi].end), inCrop]);
+      }
+    };
+    let offset = 0, end = 0;
+    for (const [a, b] of [[ref(1, 1, 1), ref(1, 1, 4)], [from, to]]) {
+      const cells = syntheticFixture(idx, { id: "lead-in", from: a, to: b, chunkSize: 1 }).evidence;
+      for (const c of cells) {
+        const phonemes = c.phonemes.map((p) => ({ ...p, start: p.start + offset, end: p.end + offset }));
+        heard.push(...phonemes.map((p) => ({ p: p.p, at: p.start })));
+        const chunk = withPosteriors(idx, { ...c, phonemes });
+        end = chunk.posteriors!.startFrame + chunk.posteriors!.nFrames;
+        checker.push(chunk, []);
+        drain();
+      }
+      offset = end;
+    }
+    checker.end();
+    drain();
+    expect(crops.map(([word]) => word)).toEqual(["قuل", "هuوa", "لAهu", "ءaحaد"]);
+    for (const [word, crop] of crops) expect(crop).toContain(word);
+  });
+});
+
 describe("early acoustic evidence for the V5 word verifier", () => {
   // Keep the final decode unchanged. Only the early head sees the acoustic edit.
   function evidence(heard: string, word = ref(104, 2, 2), position = 3) {
@@ -48,18 +81,62 @@ describe("early acoustic evidence for the V5 word verifier", () => {
     checker.end();
     const site = checker.drainPronunciationWords().find(s => s.wi === wi);
     expect(site).toBeDefined();
-    return site?.internalVowelDrops;
+    return site!;
   }
 
   it("separates silence at an internal vowel from a vowel substitution", () => {
-    expect(evidence("")).toMatchObject([{ position: 3, llr: expect.any(Number) }]);
-    for (const vowel of "aiuAIU") expect(evidence(vowel)).toBeUndefined();
+    expect(evidence("").internalVowelDrops).toMatchObject([{ position: 3, llr: expect.any(Number) }]);
+    for (const vowel of "aiuAIU") expect(evidence(vowel).internalVowelDrops).toBeUndefined();
+  });
+
+  it("offers its opinion of another spelling with each word: for what it heard, against what it did not", () => {
+    const word = wordOf(ref(104, 2, 2)), written = idx.phonemes.slice(word.start, word.end), at = 4;
+    const swapped = written.slice(0, at) + "ف" + written.slice(at + 1);
+    expect(evidence("ف", ref(104, 2, 2), at).earlyGain!(swapped)).toBeGreaterThan(3);
+    expect(evidence(written[at], ref(104, 2, 2), at).earlyGain!(swapped)).toBeLessThan(-3);
+  });
+
+  it("marks the word that opens the take, and no other", () => {
+    expect(evidence("", ref(104, 2, 1)).opensTake).toBe(true);
+    expect(evidence("").opensTake).toBeUndefined();
   });
 
   it("leaves endings, geminates and long-vowel contexts alone", () => {
-    expect(evidence("", ref(104, 2, 2), 5)).toBeUndefined();
-    expect(evidence("", ref(79, 41, 1))).toBeUndefined();
-    expect(evidence("", ref(18, 61, 2))).toBeUndefined();
+    expect(evidence("", ref(104, 2, 2), 5).internalVowelDrops).toBeUndefined();
+    expect(evidence("", ref(79, 41, 1)).internalVowelDrops).toBeUndefined();
+    expect(evidence("", ref(18, 61, 2)).internalVowelDrops).toBeUndefined();
+  });
+});
+
+describe("audio crops for the V5 word verifier", () => {
+  it("say how much of the next word they hold", () => {
+    // 103:2 إِنَّ ٱلْإِنسَـٰنَ لَفِى خُسْرٍ, one phone at a time.
+    const from = ref(103, 2, 1), to = ref(103, 2, 4);
+    const checker = createChecker(idx, { passage: { from, to }, mode: "pronunciation", externalPronunciationVerifier: true });
+    const heard: { word: number; nextPhones?: number; crop: string }[] = [];
+    let phones = "";
+    const at: number[] = [];
+    const drain = () => {
+      for (const s of checker.drainPronunciationWords()) {
+        const inCrop = [...phones].filter((_, i) => at[i] >= s.cropStartFrame40 && at[i] < s.cropEndFrame40).join("");
+        heard.push({ word: idx.words[s.wi].word, ...(s.nextPhones !== undefined && { nextPhones: s.nextPhones }), crop: inCrop });
+      }
+    };
+    for (const c of syntheticFixture(idx, { id: "next-word", from, to, chunkSize: 1 }).evidence) {
+      for (const p of c.phonemes) { phones += p.p; at.push(p.start); }
+      checker.push(withPosteriors(idx, c), []);
+      drain();
+    }
+    checker.end();
+    drain();
+    const text = (word: number) => idx.phonemes.slice(wordOf(ref(103, 2, word)).start, wordOf(ref(103, 2, word)).end);
+    expect(heard.map((h) => h.word)).toEqual([1, 2, 3, 4]);
+    // إِنَّ is queued with the first three phones of ٱلْإِنسَـٰنَ after it.
+    expect(heard[0]).toEqual({ word: 1, nextPhones: 3, crop: text(1) + text(2).slice(0, 3) });
+    for (const h of heard) {
+      const prev = h.word > 1 ? text(h.word - 1) : "";
+      expect(h.crop).toBe(prev + text(h.word) + (h.nextPhones ? text(h.word + 1).slice(0, h.nextPhones) : ""));
+    }
   });
 });
 
@@ -125,5 +202,38 @@ describe("v4 expanded pronunciation slips (long vowels, vowel length, extended m
     const twoV = scorePhonemeSlip({ expected: "عaلiمa", heard: "عuلaمa", llrFinal: 8, llrInter1: 7, conf: 0.9 });
     expect(twoV?.errorClass).toBe("short_vowel");
     expect(twoV?.state).toBe("confirmed");
+  });
+});
+
+describe("the V5 word verifier's crop of a last word", () => {
+  it("keeps the sound of the last letter when nothing follows it, and stops at the next phone otherwise", () => {
+    // 103:2 إِنَّ ٱلْإِنسَـٰنَ لَفِى خُسْرٍ, recited to its end.
+    const from = ref(103, 2, 1), to = ref(103, 2, 4);
+    const checker = createChecker(idx, { passage: { from, to }, mode: "pronunciation", externalPronunciationVerifier: true });
+    const chunk = withPosteriors(idx, syntheticFixture(idx, { id: "final-ra", from, to, chunkSize: 256 }).evidence[0]);
+    checker.push(chunk, []);
+    checker.end();
+    const crops = new Map(checker.drainPronunciationWords().map((s) => [idx.words[s.wi].word, s]));
+    const phones = chunk.phonemes;
+    const khusr = crops.get(4)!;
+    expect(khusr.nextWi).toBeNull();
+    // The ra's spike is the last phone; 160 ms of its trill stay in the crop.
+    expect(khusr.cropEndFrame40).toBe(phones.at(-1)!.end + 1 + 4);
+    // ٱلْإِنسَـٰنَ is cropped with لَفِى after it: up to the first phone of خُسْرٍ.
+    const insan = crops.get(2)!;
+    expect(insan.nextWi).toBe(khusr.wi - 1);
+    expect(insan.cropEndFrame40).toBe(phones[wordOf(ref(103, 2, 4)).start - wordOf(from).start].start);
+  });
+
+  it("adds nothing after a final qalqalah letter", () => {
+    // 113:1 قُلْ أَعُوذُ بِرَبِّ ٱلْفَلَقِ, recited to its end.
+    const from = ref(113, 1, 1), to = ref(113, 1, 4);
+    const checker = createChecker(idx, { passage: { from, to }, mode: "pronunciation", externalPronunciationVerifier: true });
+    const chunk = withPosteriors(idx, syntheticFixture(idx, { id: "final-qaf", from, to, chunkSize: 256 }).evidence[0]);
+    checker.push(chunk, []);
+    checker.end();
+    const falaq = checker.drainPronunciationWords().find((s) => idx.words[s.wi].word === 4)!;
+    expect(chunk.phonemes.at(-1)!.p).toBe("ق");
+    expect(falaq.cropEndFrame40).toBe(chunk.phonemes.at(-1)!.end + 1);
   });
 });

@@ -60,7 +60,8 @@ export interface PositionEvent {
   /**
    * Set on the locked event that starts a misfit hold. An open issue stays open only when its own edit makes the
    * heard words after it fit the anchor again; every other open issue ends `uncertain`, as on a lock drop. The
-   * checker's window stays so tokens heard after this are still judged.
+   * checker's window stays so tokens heard after this are still judged. `timeMs` is the held word's own time, not
+   * the time the hold began.
    */
   hold?: "start";
   /**
@@ -104,7 +105,7 @@ export type PronunciationErrorClass =
   | "consonant_zha_dhal"
   | "consonant_kha_ha"
   | "consonant_shin_sin"
-  /** A consonant swap outside the pairs above (و/ف, or any that makes another word of the reference). */
+  /** A consonant swap outside the pairs above, or a consonant left out: `observed` spells the word as heard. */
   | "consonant_other"
   | "missing_shadda"
   | "madd_natural"
@@ -150,6 +151,13 @@ export interface CheckerEvent {
   observed?: string;
   confidence: number;
   /**
+   * Pronunciation Mode: how strong the evidence for this note is; higher is stronger. The unit depends on the class
+   * (a log-likelihood ratio for vowels and consonants, 1 - P(written class) for shadda and tajweed), so it only ranks
+   * notes of the same `errorClass`, from the same models. Not a probability that the note is right. Absent on
+   * memorization mistakes and on `madd_natural`, where `madd.held` is the measurement.
+   */
+  score?: number;
+  /**
    * Occurrence-aware checker (Tilawa-v2): which recitation of this word the decision belongs to, from 1. Absent
    * unless the checker tracks occurrences.
    */
@@ -162,6 +170,12 @@ export interface CheckerEvent {
    * `resolved` or `uncertain`. Absent on every other event.
    */
   due?: true;
+  /**
+   * Set on a second `resolved` event of a skip (`policy.outOfOrder`): the skipped ayahs were recited, but after the ayahs
+   * that follow them, which were not said again. `location` is the first skipped word. The same id was sent `resolved`
+   * before, when the reciter came back to them. Absent on every other event.
+   */
+  outOfOrder?: true;
   /** Measured and expected counts for `madd_natural` events. Absent on every other event. */
   madd?: MaddDetail;
 }

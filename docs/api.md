@@ -85,7 +85,7 @@ interface Tilawa {
 
 - **`startFreeRecitation(policy?)`**: a session for recitation from anywhere in the Quran. The tracker finds the place.
 - **`startMemorization({ surah, fromAyah, toAyah }, policy?)`**: a session for a declared passage. The tracker stays in it while the reader is inside it, `position.expected` is the word the reader should be on, and mistakes are judged against the passage. A reader who reads on past `toAyah` is still followed, and the next ayah or two are checked as part of the recitation: call `end()` at the passage's end, or ignore events whose `location` is past it. Throws a `RangeError` for an empty or reversed passage.
-- **`listen(session, options?)`**: web only. Opens the microphone and streams it into the session. On Node and React Native it rejects with `MicrophoneError("unavailable")`: push audio yourself.
+- **`listen(session, options?)`**: web only. Opens the microphone and streams it into the session. On Node and React Native it rejects with `MicrophoneError("unavailable")`: push audio yourself, or on Node use [`startMicrophone`](#microphone-on-node).
 - **`capabilities`**: the `capabilities` event every session sends first.
 - **`model`**: `TilawaModelInfo` `{ id, version, sha256, tier, backend, fallbacks }`. `version`, `sha256` and `tier` are null for a passed-in model that isn't in the registry. `backend` is, for example, `onnxruntime-web/webgpu`. `fallbacks` says why each earlier web provider was skipped.
 - **`dispose()`**: disposes every open session and releases the ONNX model (unless you passed `model`). Idempotent. Starting a session afterwards throws.
@@ -239,7 +239,37 @@ In a declared passage, the default `refinements.declaredStart` rule can lock on 
 
 Use `word` to place the cursor and `span` to show the matched range. A position update can cover several words at once. Use [`checker` events](#checker) for decisions about mistakes.
 
-`ayahsRecited(events)` turns a list of events into the ayahs recited, in order: the best word of every `locked` position, with consecutive repeats of one ayah collapsed.
+`ayahsRecited(events)` turns a list of events into the ayahs recited, in order: the best word of every `locked` position, with consecutive repeats of one ayah collapsed. For the time of each word, see [Word times and subtitles](#word-times-and-subtitles).
+
+### `scoreRecitation`
+
+`scoreRecitation(events, { reference, passage })` scores a take. Call it once the session has ended, with every event it sent. It is a pure function: sessions never call it, and it returns word references, never Quran text.
+
+```ts
+import { loadReferenceIndex, scoreRecitation } from "@tilawa/core";
+
+const reference = loadReferenceIndex(refV3); // @tilawa/core/assets/ref-v3.json, the session's reference
+const { score, coverage, counts, added, words } = scoreRecitation(events, { reference, passage: session.passage });
+```
+
+`passage` is `{ surah, fromAyah, toAyah }`, or `{ from: { surah, ayah }, to: { surah, ayah } }` to cross surahs. Leave it out (or null) for a free recitation.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `score` | `number \| null` | 0-100: `correct / (correct + mistake + missed + added)`, rounded down, so a confirmed mistake in the passage never shows 100. Null when no word was judged. |
+| `coverage` | `number \| null` | 0-100, rounded down: how far into the passage the reader got. Null in free recitation. |
+| `counts` | `Record<WordResult, number>` | How many words have each result. |
+| `added` | `number` | Confirmed added words. |
+| `words` | `ScoredWord[]` | `{ surah, ayah, word, result }` in mushaf order: every word of the passage, or in free recitation the words recited or missed. |
+
+`result` is `correct`, `mistake`, `uncertain`, `missed` (left out before the furthest word reached, including the passage's opening) or `unreached` (after it). Stopping early leaves words `unreached`: that lowers `coverage`, not `score`.
+
+- **`resolved`** costs nothing, whatever `countSelfCorrections` says: the reader corrected themselves, or the suspicion was withdrawn, and the events don't tell the two apart.
+- **`uncertain`** words are left out of the score. Show `counts.uncertain` when it is high: the score then rests on fewer words.
+- **`added_word`** lowers the score but marks no word: its `location` is the word it was heard before, which may be right.
+- **`skipped_passage`** and `omitted_word` mark every word they cover `missed`, not only the one at `location`.
+- **Pronunciation classes** count as mistakes when confirmed. Filter them out of `events` to score memorization alone.
+- Words outside `passage` are ignored, so reading on past its end changes nothing.
 
 ### `checker`
 
@@ -255,6 +285,7 @@ A possible mistake.
 | `expected?` | `string` | The phonemes expected there. |
 | `observed?` | `string` | The phonemes heard. |
 | `confidence` | `number` | Mean decoder confidence over the mistake's phonemes. |
+| `score?` | `number` | Pronunciation Mode only: how strong the evidence for this note is, higher is stronger. Only ranks notes of the same `errorClass`, see [below](#ranking-pronunciation-notes). Not in 2.5.1 and earlier. |
 | `occurrence?` | `number` | For a word recited more than once, which recitation this decision belongs to, from 1. Added in 2.0. |
 
 Error classes (`ErrorClass` = `MemorizationErrorClass | PronunciationErrorClass`):
@@ -265,6 +296,68 @@ Error classes (`ErrorClass` = `MemorizationErrorClass | PronunciationErrorClass`
 `ALL_CLASSES` lists every class.
 
 The **V5 word verifier** evaluates pronunciation on completed, aligned words. The memorization checker handles changes in the word sequence and can emit `wrong_word`, `omitted_word`, `added_word`, or `skipped_passage`. Consume those classes from the session's `checker` events in both free recitation and declared memorization, including with `pronunciation: true`. The pronunciation `classes` filter applies only to pronunciation events.
+
+#### Ranking pronunciation notes
+
+`confidence` says how clear the audio was, not how sure the note is. To show the surest notes first, or to hide the weakest ones, sort the notes of one `errorClass` by `score`:
+
+```ts
+const vowels = notes.filter((e) => e.errorClass === "short_vowel").sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+```
+
+- **Compare within one class only.** The unit changes from class to class: a log-likelihood ratio, with no upper limit, for vowels and consonants; one minus the probability of the written sound for `missing_shadda`, `tafkheem`, `ghunna` and `qalqalah`. A `short_vowel` at 7 is not surer than a `ghunna` at 0.95.
+- **It is not a probability.** A `ghunna` at 0.95 is not right 95% of the time. If you hide notes below a value, choose it on your own recordings, for each class, and check it again when the models or the SDK version change.
+- **It can be absent**: on memorization mistakes, and on `madd_natural`, where `madd.held` is the measurement.
+
+---
+
+## Word times and subtitles
+
+`wordTimes(events, reference)` turns all of a session's events into the time each word was heard. `wordTimesToSrt`, `wordTimesToVtt` and `wordTimesToCsv` write the result as text. They are pure functions, exported from `@tilawa/core`. The words shown come from you.
+
+```ts
+import { wordTimes, wordTimesToVtt } from "@tilawa/core";
+import reference from "@tilawa/core/assets/ref-v3.json" with { type: "json" };
+
+const events = [];
+session.subscribe((e) => events.push(e));
+// ... push the audio
+await session.end();
+
+const times = wordTimes(events, reference);
+const vtt = wordTimesToVtt(times, { text: ({ surah, ayah, word }) => myWords[`${surah}:${ayah}`][word - 1], endMs: session.now() });
+```
+
+`reference` only supplies the number of words in each ayah: any `{ ayahs: { s, a, w }[] }` with one entry in `w` per word works.
+
+**The engine doesn't measure where a word ends.** A `position` event is sent as a word begins, so `heardMs` is a start. `untilMs` says how long to keep the word on screen, and includes any pause. Don't use it to cut audio or to measure how long a word was held.
+
+`WordTime`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `word` | `WordRef` | |
+| `occurrence` | `number` | Which recitation of this word in the take, from 1. `unsure` entries aren't counted. |
+| `heardMs` | `number` | Session clock: when the engine first placed the reader on this word. |
+| `untilMs` | `number \| null` | When the next word was heard, the place was lost, or the session made its last report. Null while nothing has followed. |
+| `grouped?` | `true` | No event named this word on its own. `heardMs` is the time of the later word reported in its place, so it's only an upper bound. |
+| `unsure?` | `true` | The reader turned out to be elsewhere right after this word. It may be a wrong guess, or the last word before a restart. |
+
+Entries are in the order recited:
+
+- **Restarts and moves back**: the words are listed again, with the next `occurrence`.
+- **Pauses**: the word before the pause stays current until the next word. If the place is lost, it ends there.
+- **Skipped words**: a word the checker reports as `omitted_word` isn't listed, nor are the words of a `skipped_passage` that no event named. An `uncertain` omission stays, as `grouped`.
+- **Opening basmala**: in free recitation, a basmala the engine reports as `prefix` isn't listed, even when it is 1:1.
+- **Wrong places**: when the engine follows the wrong passage for several words, they are listed as heard.
+
+The writers:
+
+- `wordTimesToSrt(times, { text, endMs? })`: one subtitle for each unbroken reading of an ayah. A restart, a move or a lost place starts another. Subtitles never overlap: ayahs first heard at the same time share one.
+- `wordTimesToVtt(times, { text, endMs? })`: the same cues, with a timestamp before each later word for word-by-word highlighting.
+- `wordTimesToCsv(times, { text? })`: one row for each entry: `surah,ayah,word,occurrence,heard_ms,until_ms,grouped,unsure`, then `text` if you pass it.
+
+SRT and WebVTT leave out `unsure` words. `endMs` ends the last cue when its `untilMs` is null; without it, they throw a `RangeError`. Times are on the [session clock](#the-session-clock): with the VAD on, they don't match the original recording.
 
 ---
 
@@ -277,8 +370,8 @@ All exported from `@tilawa/core`.
 | `TilawaLoadError` | `stage: "model" \| "reference" \| "warmup"`, `cause` | `createTilawa` |
 | `ModelIntegrityError` | | `createTilawa`, `fetchModel`, loaders: truncated, oversized or sha256 mismatch |
 | `ModelBudgetError` | | `createTilawa`, `fetchModel`: over the 200 MiB budget (`MODEL_BUDGET_BYTES`) |
-| `MicrophoneError` | `reason: "denied" \| "unavailable" \| "insecure-context"` | `listen`, `prepareMicrophone`, `startMicrophone` |
-| `SessionEndedError` | | `pushAudio`, `end`, `pushEvidence`, `endEvidence`, `listen` on an ended or disposed session |
+| `MicrophoneError` | `reason: "denied" \| "unavailable" \| "insecure-context"` | `listen`, `prepareMicrophone`, `startMicrophone` (web and Node) |
+| `SessionEndedError` | | `pushAudio`, `end`, `pushEvidence`, `endEvidence`, `listen`, `startMicrophone` on an ended or disposed session |
 
 `createTilawa` also rejects with an `AbortError` (a `DOMException`, or `signal.reason` if that is an Error) when you abort `signal`. `LoadStage` and `MicrophoneErrorReason` are exported as types.
 
@@ -293,7 +386,8 @@ Runtime-neutral: no Node built-ins, no ONNX Runtime import. Use it for types, or
 - `createEngine(options: EngineOptions): Engine`: sessions from a loaded reference and model, without `createTilawa`'s loading. `EngineOptions` is `{ reference: ReferenceIndex, model: LoadedModel, phrases?, listener?: ListenerOptions, recordEvidence?, info?: { tier?, backend?, modelSha256? } }`. `Engine` has `capabilities`, `startFreeRecitation` and `startMemorization`.
 - Types: `Engine`, `EngineOptions`, `Session`, `TilawaSession`, `SessionState`, `SessionPolicy`, `ResolvedSessionPolicy`, `MemorizationPassage`, `DeclaredPassage`, `AudioTap`, `CapabilityEvent`, `EngineEvent`, `ListenerOptions`, `VadOptions`, and the `createTilawa` types `Tilawa`, `TilawaOptions`, `TilawaModelInfo`, `LoadProgress`, `Microphone`, `MicrophoneOptions`.
 
-**Events**: `EVENT_SCHEMA_VERSION`, `ALL_CLASSES`, `MEMORIZATION_CLASSES`, `ayahsRecited`; types `CheckerEvent`, `CheckerState`, `ErrorClass`, `MemorizationErrorClass`, `PronunciationErrorClass`, `PositionEvent`, `PositionCandidate`, `TrackerState`, `WordRef`, `WordSpan`.
+**Events**: `EVENT_SCHEMA_VERSION`, `ALL_CLASSES`, `MEMORIZATION_CLASSES`, `ayahsRecited`, `scoreRecitation`; types `CheckerEvent`, `CheckerState`, `ErrorClass`, `MemorizationErrorClass`, `PronunciationErrorClass`, `PositionEvent`, `PositionCandidate`, `TrackerState`, `WordRef`, `WordSpan`, `RecitationScore`, `ScoreOptions`, `ScoredWord`, `WordResult`.
+**Events**: `EVENT_SCHEMA_VERSION`, `ALL_CLASSES`, `MEMORIZATION_CLASSES`, `ayahsRecited`, `wordTimes`, `wordTimesToSrt`, `wordTimesToVtt`, `wordTimesToCsv`; types `WordTime`, `WordTimesReference`, `SubtitleOptions`, `CheckerEvent`, `CheckerState`, `ErrorClass`, `MemorizationErrorClass`, `PronunciationErrorClass`, `PositionEvent`, `PositionCandidate`, `TrackerState`, `WordRef`, `WordSpan`.
 
 **Evidence** (types): `PhonemeEvidence` `{ inventory, frameMs, phonemes: DecodedPhoneme[], posteriors?: TopKPosteriors, decodedTo? }`, `DecodedPhoneme`, `TopKPosteriors`.
 
@@ -331,7 +425,46 @@ Runtime-neutral: no Node built-ins, no ONNX Runtime import. Use it for types, or
 - `loadNodeModel(dir, { threads? }): Promise<LoadedModel>`: loads `manifest.json` and its ONNX file from a directory.
 - `loadNodeTier({ tier, cacheDir, registry?, threads?, ... })`: downloads a registry tier into `cacheDir` on first use, then loads it. `registry` defaults to `MODEL_REGISTRY` (v2).
 - `fsStorage(dir): ModelStorage`: files under `dir`, one per versioned key (`<id>@<version>/model.onnx`).
-- Types: `NodeTilawaOptions`, and the shared `Tilawa`, `TilawaOptions`, `TilawaModelInfo`, `LoadProgress`, `Microphone`, `MicrophoneOptions`.
+- `startMicrophone(session, options?: NodeMicrophoneOptions): Promise<Microphone>`: see [below](#microphone-on-node).
+- Types: `NodeTilawaOptions`, `NodeMicrophoneOptions`, and the shared `Tilawa`, `TilawaOptions`, `TilawaModelInfo`, `LoadProgress`, `Microphone`, `MicrophoneOptions`.
+
+### Microphone on Node
+
+`startMicrophone` runs a recorder you have installed, [FFmpeg](https://ffmpeg.org/) by default, and streams its audio into the session. The SDK doesn't ship or download one. The process is started directly, without a shell.
+
+```ts
+const mic = await startMicrophone(session, { onError: (e) => console.error(e) });
+// … later
+await mic.stop(); // stops the recorder and ends the session
+```
+
+It takes `vad`, `onLevel`, `onEvents` and `onError` from [`MicrophoneOptions`](#microphoneoptions-and-microphone-web), and:
+
+| Option | Meaning |
+|---|---|
+| `command?: string` | The recorder: a name on the PATH, or a path. Default `"ffmpeg"`. |
+| `device?: string` | The input device, by the name FFmpeg gives it. Default: the system's default input. **Required on Windows**, where FFmpeg has no default. |
+| `args?: string[]` | Replaces all of FFmpeg's arguments (`device` is then unused), for another input or another recorder. It must write raw 32-bit little-endian float PCM, mono, 16 kHz, to standard output. |
+| `signal?: AbortSignal` | Cancels the start. For a time limit, pass `AbortSignal.timeout(ms)`. |
+
+| Platform | FFmpeg input | List the devices |
+|---|---|---|
+| macOS | `avfoundation` | `ffmpeg -f avfoundation -list_devices true -i ""` |
+| Linux | `pulse` (PulseAudio, or PipeWire's PulseAudio server) | `pactl list short sources` |
+| Windows | `dshow` | `ffmpeg -list_devices true -f dshow -i dummy` |
+
+For example, to record from ALSA instead of PulseAudio: `{ command: "arecord", args: ["-q", "-D", "plughw:0", "-t", "raw", "-f", "FLOAT_LE", "-r", "16000", "-c", "1"] }` (`plughw` converts to 16 kHz mono).
+
+It resolves with a `Microphone` once the first audio arrives, and `sampleRate` is 16000. It rejects with:
+
+- `MicrophoneError("unavailable")`: the recorder isn't installed, there is no such device, or the recorder stopped. The message has what the recorder printed.
+- `MicrophoneError("denied")`: the recorder said the system refused access. This is read from its messages, so some refusals come as `unavailable`.
+- `SessionEndedError`: the session isn't `active`, or ended during the start.
+- An `AbortError`, or `signal.reason`: you aborted `signal`.
+
+If the recorder stops later, or sends nothing for 5 seconds (a microphone was unplugged), `onError` gets a `MicrophoneError`. The session stays open: call `stop()` to end it and get its last events. If the session ends first, the recorder is stopped too.
+
+The operating system gives microphone permission to the app that runs Node (your terminal, or your Electron app). If `onLevel` stays at −120 dBFS, the input is pure digital silence: check that permission and the device.
 
 ## `@tilawa/core/react-native`
 

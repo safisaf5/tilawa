@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+- **Microphone on Node (opt-in).** `startMicrophone(session, options?)` from `@tilawa/core/node` streams the microphone into a session through an FFmpeg (or another recorder) you already have installed; nothing is bundled or downloaded. See `docs/api.md`. `listen()` is unchanged and stays web only.
+- **`scoreRecitation(events, { reference, passage })`.** An optional pure helper next to `ayahsRecited`: a result for every word (`correct`, `mistake`, `uncertain`, `missed`, `unreached`), how much of the passage was reached, and a 0-100 score over what was recited. Events and sessions are unchanged. See docs/api.md#scorerecitation.
+- **Word times and subtitles.** `wordTimes(events, reference)` gives the time each word was heard, and `wordTimesToSrt`, `wordTimesToVtt` and `wordTimesToCsv` write it out with your own text. These are word starts: the engine doesn't measure word ends. See `docs/api.md`.
 - **`providers` on Node.** `createTilawa({ providers })` from `@tilawa/core/node` passes the ONNX Runtime execution providers through (e.g. `["cuda", "cpu"]` on a Linux server), as React Native already does; the default stays `["cpu"]`. It applies to models loaded from a custom `storage`. `modelDir` and the default cache directory get it at the next engine promotion, which must also forward `providers` in `src/node.ts` (`loadNodeModel`, `loadNodeTier`).
+- **`score` on pronunciation notes** (at the next engine promotion). `CheckerEvent.score` is the strength of the evidence for a Pronunciation Mode note, which `confidence` (how clear the audio was) doesn't say. The unit depends on the class, so it only ranks notes of the same `errorClass`, and it is not a probability. Optional, and absent on memorization mistakes and `madd_natural`. See `docs/api.md`.
 
 ## 2.5.1
 

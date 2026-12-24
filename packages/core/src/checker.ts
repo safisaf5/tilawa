@@ -36,10 +36,30 @@ export interface CheckerPolicy {
    * `afterWords` must be a positive integer. The usual two-ayah and end-of-session deadlines still apply.
    */
   confirmOmission?: { afterWords: number };
+  /**
+   * In a declared passage, judge the word the take ended on from what was heard for it. Every other word is judged once
+   * the words after it are read; the last one has none, so another word said in its place, or in the place of the word
+   * after it, passes without a verdict, though the tracker has locked the word on its opening. With this set, `end()`
+   * decides it as a wrong or an omitted word, `uncertain` when the audio is too weak. A word cut short by the end is
+   * not judged. Default false.
+   */
+  judgeLastWord?: boolean;
+  /**
+   * In a declared passage, a single word left out and then said after a later word, before its omission is confirmed,
+   * ends `resolved`, and is not an added word where it was said. A long word does so already: the alignment follows the
+   * reciter back to it. A short one costs less to read as extra speech, so without this it is reported twice, omitted
+   * and added. Default false.
+   */
+  returnedWord?: boolean;
   /** Whether resolved errors (self-corrections, recovered skips) count as mistakes. Default false. */
   countResolved?: boolean;
   /** Mean decoder confidence over an error's phonemes below which it ends `uncertain`, never `confirmed`. Default 0.6. */
   minConfidence?: number;
+  /**
+   * Opt-in: confirm an omitted word of at most 3 phones (مِن, لَا, فِى) when the early head hears it missing and the final head
+   * does not disagree, though the pair stays under the usual margin. Models without an early head are unchanged. Default false.
+   */
+  confirmShortOmission?: boolean;
   /**
    * Before confirming a wrong, omitted or added word, compare how well the chunk posteriors around it (the word and one
    * either side) support the written words versus what was decoded, over all CTC timings. If the written words fit
@@ -52,6 +72,14 @@ export interface CheckerPolicy {
    * recited right, as a declared session does. Default true.
    */
   finaliseFree?: boolean;
+  /**
+   * Say when skipped ayahs that were recited after all came in the wrong order: the reciter read ahead, said the skipped
+   * ayahs, then went on without saying again the ayahs they had read ahead (4, 6, 5, 7). The skip ends `resolved` as
+   * before, and once two words past them are heard right that `resolved` event is sent again with
+   * {@link CheckerEvent.outOfOrder}. A reciter who goes back and reads on from there (4, 6, 5, 6, 7) corrected
+   * themselves, and nothing more is sent. Nothing is sent either when the take ends before those two words. Default false.
+   */
+  outOfOrder?: boolean;
   /**
    * The checker's refinements of rc.1's rules ({@link CheckerRefinements}): `omissionDue` is on unless set `false`.
    */
@@ -146,11 +174,20 @@ export interface CompletedPronunciationWord {
   nextWi: number | null;
   cropStartFrame40: number;
   cropEndFrame40: number;
+  /** Phones of the next word heard so far. The word is queued before the next one ends, so the crop can hold only its start. */
+  nextPhones?: number;
   confidence: number;
   boundary: WordBoundaryState;
   occurrence: number;
   /** Internal short vowels whose deletion the early acoustic head prefers to every vowel realization. */
   internalVowelDrops?: readonly { position: number; llr: number }[];
+  /**
+   * Nats by which the early acoustic head prefers `heard` to the word as written, over the word's own frames; null once
+   * those frames are gone, or without that head. It leans on the text less than the final head does.
+   */
+  earlyGain?: (heard: string) => number | null;
+  /** No word was heard before this one: the recording may have opened inside it. */
+  opensTake?: boolean;
   isExactForm: (heard: string) => boolean;
 }
 
@@ -221,6 +258,8 @@ const JUMP_WORDS = 4;
  * shares most of its words with the passage, a deliberate jump doesn't.
  */
 const FITS_PASSAGE = 0.35;
+/** policy.returnedWord: the share of the missing word's cost as extra speech that reading it there has to save. */
+const RETURNED = 0.6;
 /** Nats by which the decoded words must beat the written ones over the local window for the error to stand. */
 const SUPPORT = 10;
 /**
@@ -258,8 +297,17 @@ const SUFFIX_HOLD_MS = (1 + 2) * 2 * 40;
 const CASE_NEED = 5;
 /** The early head overrules the final head only when the final head's own preference is at most this many nats. */
 const CASE_FINAL_FLOOR = 5;
+/** Longest crop (40 ms frames) to send the word verifier: its 3.8 s limit, less its padding and 160 ms of tail. */
+const CROP_MAX = 88;
 /** Measured 40 ms frame lag of `inter1` behind the final head, used to bound its acoustic window. */
 const CASE_INTER1_LAG = 4;
+/**
+ * Frames (40 ms) of the word verifier's crop kept past the last phone when nothing follows it. A CTC spike marks where a
+ * letter is recognized, and a final letter sounds on after it, as the trill of a ra does. Not for the qalqalah letters:
+ * with the longer crop, the verifier hears a bounce in learners' final letters that were judged to have none.
+ */
+const CROP_TAIL = 4;
+const CROP_NO_TAIL = new Set("قطبجد");
 
 const INF = Infinity;
 const OP_START = 0;
@@ -350,6 +398,8 @@ interface Issue {
    * word on the word's own frames. Requires `inter1` so final-head-only models do not fire at a sub-`SUPPORT` margin.
    */
   caseEnding?: { written: readonly string[]; swapped: readonly string[] };
+  /** policy.judgeLastWord: the word the take ended on. No later word will come, so the end decides it. */
+  closing?: boolean;
 }
 
 interface Open {
@@ -360,6 +410,21 @@ interface Open {
   occurrence?: number;
   /** refinements.omissionDue: the reciter read on past this omission; its `suspected` events carry `due`. */
   due?: true;
+  /** policy.outOfOrder: the skipped ayahs were said after the ones that follow them; sent with the last `resolved`. */
+  outOfOrder?: true;
+}
+
+/** policy.outOfOrder: skipped ayahs the reciter came back to, until they read on. */
+interface Recovered {
+  o: Open;
+  /** The `resolved` event already sent. */
+  sent: CheckerEvent;
+  /** The furthest ayah read before coming back. */
+  ahead: number;
+  /** Frame the return starts on. */
+  from: number;
+  /** Skipped words heard since. */
+  said: Set<number>;
 }
 
 const copyTextCache = new WeakMap<ReferenceIndex, ReadonlySet<number>>();
@@ -423,7 +488,10 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   const v2 = options.v2 ?? {};
   const v3 = !!boundaryToken;
   const heads = new HeadFrames(boundaryId);
-  const gating = { ...v2.gating, absenceSpanQuality: v2.gating?.absenceSpanQuality ?? v3 };
+  const gating = {
+    ...v2.gating, absenceSpanQuality: v2.gating?.absenceSpanQuality ?? v3,
+    shortOmissionEarly: v2.gating?.shortOmissionEarly ?? policy.confirmShortOmission === true,
+  };
   const gatingOn = () => gating.enabled === true || ((gating.enabled ?? "auto") === "auto" && heads.hasAny);
   const windowsCfg = v2.boundaryWindows ?? v3;
   const snapFrames = typeof windowsCfg === "object" ? (windowsCfg.snapFrames ?? 3) : 3;
@@ -461,6 +529,8 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   const watching = new Set<string>();
   /** Latest locked word. A span that the cursor has left falls back to the copy it is on. */
   let cursor = -1;
+  /** policy.judgeLastWord: the words the tracker has locked, which the page shows as recited. */
+  const shown = new Set<number>();
   /**
    * Ayahs the alignment has actually read, and ayahs the tracker has locked, so a never-read ayah between
    * two committed locks can be judged by the closed read-versus-skip forward sum. Cleared when the lock drops.
@@ -521,6 +591,11 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   let frameMs = 0;
   let nowMs = 0;
   let trackerLocked = false;
+  /**
+   * The tracker has locked at least once. A declared passage is aligned from the first sound on, before that, and the
+   * opening of a phrase not yet heard whole (isti'adha) can fit words two ayahs into it.
+   */
+  let placed = false;
   /** Aligning against the declared passage; false while following a deliberate jump off it. */
   let declared = !!passage;
   /** Phonemes since the last anchor (or the latest `HISTORY` while not anchored). */
@@ -619,10 +694,14 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   const open = new Map<number, Open>();
   /** Words whose error was confirmed or ended uncertain; never reopened. */
   const decided = new Set<number>();
+  /** Ayah-final words last heard in a joined form too far from the one the reference phonemes have ({@link saidJoined}). */
+  const readOn = new Set<number>();
   /** Word spans of already-confirmed skipped_passage warnings, so a broader later realignment does not duplicate them. */
   const confirmedSkips: { word: number; last: number }[] = [];
   const overlapsConfirmedSkip = (word: number, last: number) => confirmedSkips.some((s) => word <= s.last && s.word <= last);
   const emitted: CheckerEvent[] = [];
+  /** policy.outOfOrder: by first skipped word. */
+  const recovered = new Map<number, Recovered>();
   let seq = 0;
 
   const event = (o: Open, state: CheckerState, confidence?: number): CheckerEvent => {
@@ -641,6 +720,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       confidence: conf,
       ...(occurrencesOn ? { occurrence: o.occurrence ?? occurrence } : {}),
       ...(o.due && state === "suspected" && { due: true as const }),
+      ...(o.outOfOrder && { outOfOrder: true as const }),
     };
     emitted.push(e);
     return e;
@@ -1104,6 +1184,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       passage.to = Math.max(passage.from, passage.to + delta);
     }
     clearLedger();
+    recovered.clear();
     // The next lock in this same batch is the continuation. Score it against the slid window, not the copy's.
     const ayah = ayahOf[anchor!];
     lo = words[ayahFirst[Math.max(0, ayah - 1)]].start;
@@ -1126,6 +1207,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       out.push(event(o, finalState));
     }
     sealAll(out);
+    recovered.clear();
     anchor = null;
     furthest = -1;
     obs = obs.slice(-AFTER_DROP);
@@ -1460,8 +1542,14 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     }
     dp.rows = m;
 
+    // The same word can also end the ayah before a declared passage (ٱلْمِيزَانَ in 55:8 and 55:9). At equal cost the reciter
+    // is inside the passage, past an omission, not back before its start.
+    const start = declared && !latched && passage ? words[passage.from].start - lo : -1;
     let i = 0;
-    for (let k = 1; k <= n; k++) if (d[m * w + k] < d[m * w + i]) i = k;
+    for (let k = 1; k <= n; k++) {
+      const v = d[m * w + k], best = d[m * w + i];
+      if (v < best || (v === best && i <= start && k > start)) i = k;
+    }
     const steps: Step[] = [];
     let j = m;
     for (;;) {
@@ -1560,8 +1648,8 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     return path;
   };
 
-  /** Whether a visit's cost makes the words `[v.word, last]` it covers a wrong word rather than a mispronounced one. */
-  const wrong = (v: Visit, last = v.word) => {
+  /** Whether a visit's cost puts what was heard far from the words `[v.word, last]` as the reference aligns them. */
+  const farOff = (v: Visit, last = v.word) => {
     let weight = 0;
     let consonants = 0;
     for (let k = words[v.word].start; k < words[last].end; k++) {
@@ -1572,12 +1660,29 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     const length = words[last].end - words[v.word].start;
     return v.cost / ((weight * v.covered) / length) > WRONG && v.hard >= Math.max(1, Math.min(MIN_HARD, consonants));
   };
+  /**
+   * An ayah-final word heard exactly as it is read into the next ayah. The alignment only has its form at a stop, and
+   * a ة with tanween is two consonants away from that. `waslForms` keeps the tanween as ن; before a ب it is read م
+   * (iqlab): مُّطَهَّرَةٍۭ (80:14) is مuطaهaرaه at a stop and مuطaهaرaتiم before بِأَيْدِى.
+   */
+  const saidJoined = (v: Visit) => {
+    const joined = index.waslForms?.[v.word];
+    // Before a hamzat al-wasl the tanween takes a kasra (لُّمَزَةٍ ٱلَّذِى, 104:1-2), which `waslForms` doesn't have.
+    if (!joined || v.obsTo <= v.obsFrom || index.wordText?.[v.word + 1]?.startsWith("ٱ")) return false;
+    const heard = obs.slice(v.obsFrom, v.obsTo).map((p) => p.p).join("");
+    return heard === joined || (joined.endsWith("ن") && ref[words[v.word].end] === "ب" && heard === `${joined.slice(0, -1)}م`);
+  };
+  /** Whether a visit's cost makes the words `[v.word, last]` it covers a wrong word rather than a mispronounced one. */
+  const wrong = (v: Visit, last = v.word) => farOff(v, last) && !(last === v.word && saidJoined(v));
 
   const skeleton = (wi: number) => [...ref.slice(words[wi].start, words[wi].end)].filter((p) => CONSONANTS.has(p)).join("");
   const hasConsonant = (wi: number) => [...ref.slice(words[wi].start, words[wi].end)].some((p) => CONSONANTS.has(p));
 
-  /** Score phonemes heard where the alignment skipped words `[from, to]`, as one visit over them. */
-  const scoreGap = (from: number, to: number, said: Heard[]): Visit => {
+  /**
+   * Score phonemes heard where the alignment skipped words `[from, to]`, as one visit over them; with `cut`, over as
+   * much of them as was said.
+   */
+  const scoreGap = (from: number, to: number, said: Heard[], cut = false): Visit => {
     const start = words[from].start;
     const end = words[to].end;
     const v: Visit = { word: from, covered: end - start, consumed: said.length, cost: 0, hard: 0, kept: 0, obsFrom: 0, obsTo: 0 };
@@ -1591,6 +1696,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
         charge(v, o.op === "del" ? delCharge(at - 1) : subCharge(o.ref, o.op === "sub" ? o.obs : o.ref));
       }
     }
+    if (cut) return { ...v, covered: a.end - start };
     for (let k = a.end; k < end; k++) charge(v, delCharge(k));
     return v;
   };
@@ -1853,6 +1959,8 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       if (!counts(v) || v.word < anchor!) continue;
       last.set(v.word, v);
       if (!wrong(v)) right.add(v.word);
+      if (farOff(v) && saidJoined(v)) readOn.add(v.word);
+      else readOn.delete(v.word);
     }
     for (const v of visits) {
       if (!counts(v) || wrong(v) || v.word < anchor! || v.obsFrom < 0 || v.obsTo <= v.obsFrom) continue;
@@ -2585,6 +2693,43 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     return after.size >= minimumWords && (afterSince.size >= 1 || trackerPast) && sureOf(o);
   };
 
+  /** policy.outOfOrder: a skip of whole ayahs just ended `resolved`. Watch it if the reciter came back to it from ahead. */
+  const noteRecovered = (o: Open, sent: CheckerEvent, visits: Visit[]) => {
+    const { cls, word, last } = o.issue;
+    if (cls !== "skipped_passage" && cls !== "omitted_word") return;
+    if (words[word].start !== words[ayahFirst[ayahOf[word]]].start || words[last].end !== words[ayahLast[ayahOf[last]]].end) return;
+    let at = -1;
+    for (const v of visits) {
+      if (v.obsFrom < 0) continue;
+      if (v.word >= word && v.word <= last && at > last) {
+        recovered.set(word, { o, sent, ahead: ayahOf[at], from: obs[v.obsFrom].start, said: new Set() });
+        return;
+      }
+      if (!wrong(v)) at = v.word;
+    }
+  };
+
+  /**
+   * policy.outOfOrder: once two words past the ayahs read ahead are heard right, those ayahs were either said again after
+   * the skipped ones (a correction) or not (the ayahs came in the wrong order).
+   */
+  const checkOrder = (visits: Visit[], out: CheckerEvent[]) => {
+    for (const [word, r] of [...recovered]) {
+      const { last } = r.o.issue;
+      const since = visits.filter((v) => v.obsFrom >= 0 && obs[v.obsFrom].start >= r.from);
+      for (const v of since) if (v.word >= word && v.word <= last) r.said.add(v.word);
+      if (new Set(since.filter((v) => ayahOf[v.word] > r.ahead && !wrong(v)).map((v) => v.word)).size < 2) continue;
+      recovered.delete(word);
+      if (since.some((v) => v.word > last && ayahOf[v.word] <= r.ahead)) continue;
+      // A word or two heard there by chance is not the skipped ayahs recited.
+      if (r.said.size * 2 < words.slice(word, last + 1).filter((w) => w.end > w.start).length) continue;
+      r.o.outOfOrder = true;
+      // The same mistake said again: `mistakes()` lists it once.
+      emitted.splice(emitted.indexOf(r.sent), 1);
+      out.push(event(r.o, "resolved", r.sent.confidence));
+    }
+  };
+
   /**
    * Parallel phrases the alignment has entered and left: the written phonemes against each attested substitute,
    * over the frames from the shared entry word to the shared exit word. Suffix frames sit in that one span, so
@@ -2694,6 +2839,116 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     return out;
   };
 
+  /**
+   * policy.judgeLastWord: the error on the word a declared take ended on, or null. The alignment leaves that word half
+   * read when something else was said there, or takes the speech for a step back, and neither is judged above. So the
+   * speech after the last word read right is fitted to the word after it. When the word after that one explains it
+   * better by an edit, the word was left out. When it fits neither the whole word nor its opening, another word was
+   * said in its place. An opening alone may be the word cut short by the end, and is not judged.
+   */
+  const closingWord = (visits: Visit[], issues: Map<number, Issue>): Issue | null => {
+    if (!declared || latched || !passage) return null;
+    const read = visits.filter((v) => !wrong(v) && v.obsFrom >= 0);
+    const tail = read.at(-1);
+    if (!tail) return null;
+    // One word from further back, with nothing after it, can be what was said in the word's place. A reciter who goes on
+    // from it repeated the word they were on, or went back.
+    const prior = read.at(-2);
+    const heardOf = (ps: Heard[]) => ps.map((p) => p.p).join("");
+    let back = !!prior && tail.word <= prior.word && obs.slice(tail.obsTo).filter((p) => !p.junk).length < MIN_ADDED;
+    if (prior && tail.word < prior.word && !back) return null;
+    const before = back ? prior! : tail;
+    let start = before.obsFrom;
+    let from = before.obsTo;
+    // The same word twice inside a phrase (1:1 is the basmala): the alignment set the first aside and read the second.
+    if (!back && prior && nextWord(prior.word) === tail.word && lexical.matches(tail.word, heardOf(obs.slice(prior.obsTo, tail.obsFrom)))) {
+      back = true;
+      start = prior.obsTo;
+      from = tail.obsFrom;
+    }
+    const wi = nextWord(before.word);
+    if (wi > passage.to || decided.has(wi)) return null;
+    // The passage's last word is owed a verdict. Any other, or a word perhaps only repeated, is judged when the page
+    // shows it as recited.
+    if (!shown.has(wi) && (back || nextWord(wi) <= passage.to)) return null;
+    const now = issues.get(wi);
+    if (now && now.cls !== "added_word") return null;
+    // A phrase that takes in the word before is the passage's own text (1:1 is the basmala), not a phrase to set aside.
+    const text = !!obs[from - 1]?.junk;
+    const at: number[] = [];
+    for (let k = from; k < obs.length; k++) if (text || !obs[k].junk) at.push(k);
+    const said = at.map((k) => obs[k]);
+    if (said.length < MIN_ADDED || !said.some((p) => CONSONANTS.has(p.p))) return null;
+    const heard = heardOf(said);
+    const fitFrom = (word: number, end: number) =>
+      alignSubstring(ref, words[word].start, end, heard, (o) => o === words[word].start, { strictStart: true });
+    const own = fitFrom(wi, words[wi].end);
+    const next = nextWord(wi);
+    if (next <= passage.to) {
+      const landing = words[next].start;
+      const fit = fitFrom(next, words[passage.to].end);
+      const matched = fit ? fit.path.filter((o) => o.op === "match" && landing + o.refAt < words[next].end).length : 0;
+      if (fit && matched >= Math.min(ONSET, words[next].end - landing) && fit.cost / UNIT / heard.length <= FITS_PASSAGE &&
+        (!own || fit.cost + UNIT <= own.cost)) {
+        // The path takes that reading, so the posteriors compare the words either side of the omission.
+        const path: Step[] = [];
+        for (let k = words[wi].start; k < landing; k++) path.push({ op: "del", ref: k });
+        let to = landing;
+        for (const o of fit.path) {
+          if (o.op !== "ins") to = landing + o.refAt + 1;
+          path.push(o.op === "ins" ? { op: "ins", at: to, obs: at[o.obsAt] }
+            : o.op === "del" ? { op: "del", ref: to - 1 } : { op: "diag", ref: to - 1, obs: at[o.obsAt] });
+        }
+        steps = [...steps.slice(0, before.stepTo), ...path];
+        return { cls: "omitted_word", word: wi, last: wi, obsFrom: from, obsTo: from, closing: true };
+      }
+    }
+    // Past an ayah's end the recitation may be over: other speech there is not a wrong first word.
+    if (ayahOf[wi] !== ayahOf[before.word]) return null;
+    // A word of the take heard again as it is written is that word, though it can be a consonant or two from this one.
+    const spelled = !!own && own.cost >= UNIT && read.some((v) => lexical.matches(v.word, heard));
+    if (!spelled) {
+      if (!wrong(scoreGap(wi, wi, said))) return null;
+      const opened = !own || own.path.some((o) => o.op === "match" && CONSONANTS.has(o.ref));
+      if (opened && !wrong(scoreGap(wi, wi, said, true))) return null;
+    }
+    return {
+      cls: "wrong_word", word: wi, last: wi, obsFrom: from, obsTo: obs.length, observed: heard, stringPath: !spelled, closing: true,
+      supportRange: [start, obs.length],
+    };
+  };
+
+  /**
+   * policy.returnedWord: where the omitted word `issue` names was said after all: between two consecutive words read
+   * after the gap, or after the last word read, as the obs range of that stretch; or null. The stretch has to read as
+   * those words with the missing one between them, better by an edit than with the first said twice (a repeat) or with
+   * the second begun twice (a false start).
+   */
+  const returnedAt = (issue: Issue, visits: Visit[]): [number, number] | null => {
+    const text = (wi: number) => ref.slice(words[wi].start, words[wi].end);
+    const missing = text(issue.word);
+    const cost = (reference: string, from: number, to: number) => fitSpan(reference, from, to)?.cost ?? Infinity;
+    let whole = 0;
+    for (const p of missing) whole += insertionCost("", 0, p);
+    const read = visits.filter((v) => !wrong(v) && v.obsFrom >= issue.obsFrom);
+    for (let i = 0; i < read.length; i++) {
+      const left = read[i];
+      if (left.word <= issue.last) continue;
+      // The word said there may have been read as its twin elsewhere in the window: one visit can stand between.
+      const right = [read[i + 1], read[i + 2]].find((v) => v?.word === nextWord(left.word));
+      if (!right && read.length > i + 2) continue;
+      const from = left.obsFrom, to = right ? right.obsTo : obs.length;
+      const l = text(left.word), r = right ? text(right.word) : "";
+      if (to - from - l.length - r.length < Math.max(2, missing.length - 1) || obs.slice(from, to).some((p) => p.junk)) continue;
+      const said = cost(l + missing + r, from, to);
+      if (said / UNIT / (l.length + missing.length + r.length) > FITS_PASSAGE) continue;
+      // Of what the missing word costs as extra speech, the reading with it has to save most.
+      if (cost(l + r, from, to) - said < RETURNED * whole) continue;
+      if ([l + l + r, l + r + r].every((other) => said + UNIT <= cost(other, from, to))) return [from, to];
+    }
+    return null;
+  };
+
   const evaluate = (out: CheckerEvent[], final: boolean) => {
     // The session ended, or the cursor left the span, before a unique continuation arrived.
     // Frozen slot accusations were judged on the committed window; this copy is the one they name.
@@ -2781,6 +3036,26 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     // An addition after the Quran's last word (past the end of An-Nas) has no following word to sit before, so it
     // cannot be located or reported; without this its index is out of range and the session dies.
     for (const wi of [...issues.keys()]) if (wi >= words.length) issues.delete(wi);
+    const closing = final && judged && policy.judgeLastWord ? closingWord(judged.visits, issues) : null;
+    if (closing) issues.set(closing.word, closing);
+    if (policy.returnedWord && declared && !latched && judged) {
+      const { visits } = judged;
+      const excuse = (from: number, to: number) => {
+        for (const [k, i] of [...issues]) if (i.cls === "added_word" && i.obsFrom >= from && i.obsTo <= to) issues.delete(k);
+      };
+      for (const [wi, issue] of [...issues]) {
+        if (issue.cls !== "omitted_word" || issue.word !== issue.last || decided.has(wi)) continue;
+        const at = returnedAt(issue, visits);
+        if (!at) continue;
+        issues.delete(wi);
+        excuse(at[0], at[1]);
+      }
+      // The alignment went back to the word and read it there, so it is no omission: nor is it extra speech.
+      visits.forEach((v, i) => {
+        const before = visits[i - 1];
+        if (before && v.word < before.word && !wrong(v) && v.obsFrom >= 0 && !decided.has(v.word) && !visits.slice(0, i).some((x) => x.word === v.word)) excuse(v.obsFrom, v.obsTo);
+      });
+    }
     furthest = Math.max(furthest, reached);
     for (const [wi, o] of [...open]) {
       const now = issues.get(wi);
@@ -2792,8 +3067,10 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
           continue;
         }
         open.delete(wi);
-        out.push(event(o, "resolved"));
+        const sent = event(o, "resolved");
+        out.push(sent);
         ledgerSpans.delete(wi);
+        if (policy.outOfOrder && judged) noteRecovered(o, sent, judged.visits);
       } else {
         const moved = now.cls !== o.issue.cls;
         o.issue = now;
@@ -2811,8 +3088,10 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       }
       const o: Open = { id: `${words[wi].surah}:${words[wi].ayah}:${words[wi].word}#${++seq}`, issue, sinceMs: nowMs, ...(occurrencesOn ? { occurrence } : {}) };
       open.set(wi, o);
+      recovered.delete(wi);
       out.push(event(o, "suspected"));
     }
+    if (recovered.size && judged) checkOrder(judged.visits, out);
     for (const o of [...open.values()]) {
       const { issue } = o;
       const omission = issue.cls === "omitted_word" || issue.cls === "skipped_passage";
@@ -2820,9 +3099,12 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       // the passage end so earlier audio can still resolve the suspicion.
       const followed = issue.pairOnset || onset(steps, issue);
       const past = head !== issue.word || (issue.pairOnset === true && final);
+      // policy.returnedWord: what sounds like the first word two ayahs on can be the missing word, being said. Wait for
+      // the word after it.
+      const settling = policy.returnedWord && ayahOf[reached] === ayahOf[issue.last] + 2 && ayahFirst[ayahOf[reached]] === reached;
       const due = omission
-        ? final || ayahOf[reached] >= ayahOf[issue.last] + 2
-        : past &&
+        ? final || (placed && ayahOf[reached] >= ayahOf[issue.last] + 2 && !settling)
+        : issue.closing || past &&
           followed &&
           (confirm.after === "next-word" || nowMs - o.sinceMs >= confirm.ms || (final && declared && (!latched || (policy.finaliseFree ?? true)) && [...right].some((wi) => wi > issue.last)));
       // A slot the two copies disagree on stays open until the continuation picks a copy.
@@ -2890,7 +3172,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       const p = e as PositionEvent;
       // The continuation picked a copy. Held slots are judged against that member, not sealed here.
       if (p.relocated) {
-        trackerLocked = true;
+        trackerLocked = placed = true;
         const from = wordIndex(p.relocated.from);
         const to = wordIndex(p.relocated.to);
         resolveWatching();
@@ -2900,6 +3182,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       }
       if (p.state === "locked" && p.observed[0]) {
         cursor = wordIndex(p.observed[0].word);
+        shown.add(cursor);
         // Only the first lock, before it has heard a location-unique word, holds differing slots.
         if (p.spanHold) {
           noteSpan(cursor);
@@ -2926,7 +3209,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
         next = null;
         continue;
       }
-      trackerLocked = true;
+      trackerLocked = placed = true;
       const start = wordIndex(p.observed[0].span.start);
       const end = wordIndex(p.observed[0].word);
       if (latched && !passage) {
@@ -2973,11 +3256,15 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     for (const a of [...ledgerDone]) if (a >= ayahOf[from]) ledgerDone.delete(a);
   };
 
-  const isPausedBetween = (
+  /**
+   * How two words meet. A vowel or nasal held into the next word leaves the same gap between CTC spikes as a stop, and
+   * `speech_state` reads it as silence: only a stop makes the sound itself fall.
+   */
+  const seamBetween = (
     alignedObs: readonly Heard[], fromObs: number, toObs: number, minSilMs: number, minGapMs: number,
-  ): boolean => {
+  ): "joined" | "held" | "stop" => {
     const a = alignedObs[fromObs], b = alignedObs[toObs];
-    if (!a || !b || toObs <= fromObs) return false;
+    if (!a || !b || toObs <= fromObs) return "joined";
     let prevEnd = a.end + 1;
     let maxGap = 0;
     for (let k = fromObs + 1; k <= toObs; k++) {
@@ -2987,9 +3274,13 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       if (gap > maxGap) maxGap = gap;
       prevEnd = p.end + 1;
     }
+    if (maxGap < minGapMs) return "joined";
     const silMs = heads.maxSilenceSpanMs(a.end + 1, b.start);
-    return silMs !== null ? silMs >= minSilMs && maxGap >= minGapMs : maxGap >= minGapMs;
+    if (silMs !== null && silMs < minSilMs) return "joined";
+    const quietMs = heads.maxQuietSpanMs(a.end + 1, b.start);
+    return quietMs === null || quietMs >= minSilMs ? "stop" : "held";
   };
+  const isPausedBetween = (...seam: Parameters<typeof seamBetween>) => seamBetween(...seam) === "stop";
 
   const waslVowelAfter = (alignedObs: readonly Heard[], lastObs: number): string | undefined => {
     const a = alignedObs[lastObs];
@@ -3002,6 +3293,10 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     const silMs = heads.maxSilenceSpanMs(a.end + 1, b.start);
     return silMs !== null && silMs >= 80 ? undefined : b.p;
   };
+
+  /** The short vowel the reciter ended the word on: its written one when that was heard, else one right after it. */
+  const endingVowel = (alignedObs: readonly Heard[], wi: number, span: { lastObs: number; lastRef: number }): string | undefined =>
+    span.lastRef === words[wi].end - 1 && "aiu".includes(ref[span.lastRef]) ? ref[span.lastRef] : waslVowelAfter(alignedObs, span.lastObs);
 
   const stepWordSpans = (alignedObs: readonly Heard[]) => {
     const diagSteps: { ref: number; obs: number; wi: number }[] = [];
@@ -3153,6 +3448,8 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     }
     return drops.length ? drops : undefined;
   };
+  /** Words with a memorization issue, or read on in a form the reference phonemes don't have: nothing to judge against. */
+  const unjudged = (wi: number) => open.has(wi) || decided.has(wi) || readOn.has(wi);
   /** Sites already judged, per occurrence: a word, a duration site, or a tajweed site. */
   const judgedSites = new Set<string>();
   /** Tilawa-v5: completed aligned words queued for the external LocalWordMicroscope verifier. */
@@ -3162,7 +3459,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     out: CheckerEvent[], wi: number, occ: number, key: string, j: PronunciationJudgment | null,
   ) => {
     const fullKey = `${occ}:${key}`;
-    if (judgedSites.has(fullKey) || open.has(wi) || decided.has(wi)) return;
+    if (judgedSites.has(fullKey) || unjudged(wi)) return;
     judgedSites.add(fullKey);
     if (!j || (allowedPronunciation && !allowedPronunciation.has(j.errorClass))) return;
     const e: CheckerEvent = {
@@ -3170,7 +3467,8 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       timeMs: nowMs, state: j.state, errorClass: j.errorClass, location: toRef(wi),
       expected: j.expected ?? ref.slice(words[wi].start, words[wi].end),
       ...(j.observed !== undefined ? { observed: j.observed } : {}),
-      confidence: j.confidence, ...(occurrencesOn ? { occurrence: occ } : {}),
+      confidence: j.confidence, ...(!j.madd && Number.isFinite(j.score) ? { score: j.score } : {}),
+      ...(occurrencesOn ? { occurrence: occ } : {}),
       ...(j.madd ? { madd: j.madd } : {}),
     };
     emitted.push(e);
@@ -3186,7 +3484,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     const cfg = pronunciationCfg!;
     const report = (wi: number, key: string, judge: () => PronunciationJudgment | null) => {
       const fullKey = `${occurrence}:${key}`;
-      if (judgedSites.has(fullKey) || open.has(wi) || decided.has(wi)) return;
+      if (judgedSites.has(fullKey) || unjudged(wi)) return;
       emitPronJudgment(out, wi, occurrence, key, judge());
     };
     for (const r of measured) {
@@ -3195,12 +3493,15 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     }
     // A word is read once every phone of it was heard, with no insertion or deletion inside it.
     const heardAt = new Map<number, number[]>();
+    /** Phones heard as written, by word. */
+    const matched = new Map<number, number>();
     const broken = new Set<number>();
     let reached = -1;
     for (const s of steps) {
       if (s.op === "diag") {
         const wi = index.wordAt(s.ref);
         (heardAt.get(wi) ?? heardAt.set(wi, []).get(wi)!).push(s.obs);
+        if (ref[s.ref] === alignedObs[s.obs]?.p) matched.set(wi, (matched.get(wi) ?? 0) + 1);
         reached = Math.max(reached, s.ref);
       } else if (s.op === "del") broken.add(index.wordAt(s.ref));
       else if (s.op === "ins" && s.at < ref.length && words[index.wordAt(s.at)].start < s.at) broken.add(index.wordAt(s.at));
@@ -3208,12 +3509,14 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     if (externalPronVerifier) {
       const { wordSpans } = stepWordSpans(alignedObs);
       for (const [wi, at] of heardAt) {
-        if (!at.length || open.has(wi) || decided.has(wi)) continue;
+        if (!at.length || unjudged(wi)) continue;
         // Wait until the next word has landed (or end of session) so right context is present inside the 3-word crop.
         const nextWordReady = wi + 1 < words.length && words[wi + 1].surah === words[wi].surah && heardAt.has(wi + 1) && reached >= words[wi + 1].end - 1;
         if (!final && !nextWordReady && reached < words[wi].end + 2) continue;
         const qk = `${occurrence}:wv:${wi}`;
         if (queuedPronWords.has(qk)) continue;
+        // Until the passage starts, its first words can be aligned with a lead-in (the basmala): wait for their own audio.
+        if (2 * (matched.get(wi) ?? 0) < words[wi].end - words[wi].start) continue;
         const span = wordSpans.get(wi);
         if (!span) continue;
         const ai = ayahOf[wi];
@@ -3222,22 +3525,41 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
         const boundary: WordBoundaryState = {
           pausedBefore: span.prevLastObs < 0 || isPausedBetween(alignedObs, span.prevLastObs, span.firstObs, isAyahFirst ? 80 : 160, isAyahFirst ? 160 : 200),
           pausedAfter: span.nextFirstObs < 0 ? final : isPausedBetween(alignedObs, span.lastObs, span.nextFirstObs, isAyahLast ? 80 : 160, isAyahLast ? 160 : 200),
-          waslVowel: waslVowelAfter(alignedObs, span.lastObs),
+          waslVowel: endingVowel(alignedObs, wi, span),
         };
-        const prevAt = !boundary.pausedBefore && wi > 0 && words[wi - 1].surah === words[wi].surah ? heardAt.get(wi - 1) : undefined;
-        const nextAt = !boundary.pausedAfter && wi + 1 < words.length && words[wi + 1].surah === words[wi].surah ? heardAt.get(wi + 1) : undefined;
+        let prevAt = !boundary.pausedBefore && wi > 0 && words[wi - 1].surah === words[wi].surah ? heardAt.get(wi - 1) : undefined;
+        let nextAt = !boundary.pausedAfter && wi + 1 < words.length && words[wi + 1].surah === words[wi].surah ? heardAt.get(wi + 1) : undefined;
+        // A crop longer than the verifier reads judges nothing: then leave out a neighbour that a held sound sets apart.
+        const fits = (first: readonly number[], last: readonly number[]) =>
+          (alignedObs[last.at(-1)! + 1]?.start ?? alignedObs[last.at(-1)!].end + 1) - alignedObs[first[0]].start <= CROP_MAX;
+        if (!fits(prevAt ?? at, nextAt ?? at)) {
+          const heldBefore = !!prevAt && seamBetween(alignedObs, span.prevLastObs, span.firstObs, isAyahFirst ? 80 : 160, isAyahFirst ? 160 : 200) === "held";
+          const heldAfter = !!nextAt && seamBetween(alignedObs, span.lastObs, span.nextFirstObs, isAyahLast ? 80 : 160, isAyahLast ? 160 : 200) === "held";
+          if (heldAfter && (!heldBefore || fits(prevAt!, at))) nextAt = undefined;
+          else if (heldBefore && (!heldAfter || fits(at, nextAt!))) prevAt = undefined;
+          else if (heldBefore) prevAt = nextAt = undefined;
+        }
         const prevWi = prevAt?.length ? wi - 1 : null;
         const nextWi = nextAt?.length ? wi + 1 : null;
         const firstObsIdx = prevAt?.length ? prevAt[0] : at[0];
         const lastObsIdx = nextAt?.length ? nextAt[nextAt.length - 1] : at[at.length - 1];
         const cropStartFrame40 = alignedObs[firstObsIdx].start;
-        const cropEndFrame40 = alignedObs[lastObsIdx + 1]?.start ?? alignedObs[lastObsIdx].end + 1;
+        const cropEndFrame40 = alignedObs[lastObsIdx + 1]?.start ?? alignedObs[lastObsIdx].end + 1 + (CROP_NO_TAIL.has(alignedObs[lastObsIdx].p) ? 0 : CROP_TAIL);
         const f0 = alignedObs[at[0]].start, f1 = alignedObs[at.at(-1)! + 1]?.start ?? alignedObs[at.at(-1)!].end + 1;
         const confidence = heads.stats(f0, f1).confMean ?? at.reduce((a, k) => a + alignedObs[k].conf, 0) / at.length;
         queuedPronWords.add(qk);
         pendingPronWords.push({
           wi, prevWi, nextWi, cropStartFrame40, cropEndFrame40, confidence, boundary, occurrence,
+          ...(nextWi !== null && { nextPhones: wordSpans.get(nextWi)!.lastRef - words[nextWi].start + 1 }),
           internalVowelDrops: internalVowelDrops(wi, f0, f1),
+          ...(heads.hasInter1 && {
+            earlyGain: (heard: string) => {
+              const nll = (text: string) => heads.inter1Nll([...text].map((p) => tokenId.get(p) ?? 0), f0, f1);
+              const written = nll(ref.slice(words[wi].start, words[wi].end)), said = nll(heard);
+              return written === null || said === null || !Number.isFinite(said) ? null : written - said;
+            },
+          }),
+          ...(wi === wordSpans.keys().next().value && { opensTake: true }),
           isExactForm: (heard: string) => lexical.isExactForm(wi, heard),
         });
       }
@@ -3320,7 +3642,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
       const boundary: WordBoundaryState = {
         pausedBefore: span.prevLastObs < 0 || isPausedBetween(alignedObs, span.prevLastObs, span.firstObs, isAyahFirst ? 80 : 160, isAyahFirst ? 160 : 200),
         pausedAfter: span.nextFirstObs < 0 ? final : isPausedBetween(alignedObs, span.lastObs, span.nextFirstObs, isAyahLast ? 80 : 160, isAyahLast ? 160 : 200),
-        waslVowel: waslVowelAfter(alignedObs, span.lastObs),
+        waslVowel: endingVowel(alignedObs, s.wi, span),
       };
       for (const head of ["tafkheem", "ghunna", "qalqalah"] as ArticulatoryHead[]) {
         const label = effectiveArticulatoryClass(index, head, s.wi, s.ref, boundary);

@@ -29,15 +29,24 @@ export interface SessionPolicy {
   confirm?: CheckerPolicy["confirm"];
   /** Opt in to earlier confirmation of omissions in a declared passage once this many later words are heard correctly. */
   confirmOmission?: CheckerPolicy["confirmOmission"];
+  /** Opt in to a second `resolved` event, with `outOfOrder: true`, when skipped ayahs were recited in the wrong order. */
+  outOfOrder?: boolean;
+  /** Opt in to a verdict at `end()` on the last word of a declared take, from what was heard for it. */
+  judgeLastWord?: CheckerPolicy["judgeLastWord"];
+  /** Opt in: a word left out and then said later, before its omission is confirmed, ends `resolved`. */
+  returnedWord?: CheckerPolicy["returnedWord"];
   /** Below this mean decoder confidence an error ends `uncertain`. Default 0.6. */
   minConfidence?: number;
+  /** Opt in to confirming the omission of a very short word (مِن, لَا) on the early head's evidence. Default false. */
+  confirmShortOmission?: boolean;
   /**
    * The tracker and checker see evidence in cells of this much audio on a fixed grid, so their events don't depend on
    * how the caller chunks audio or evidence. Default: one CTC frame (40 ms), so a cell is passed on as soon as it is decoded.
    */
   evidenceMs?: number;
   /**
-   * Refinements of the 1.0.0-rc.1 engine's rules ({@link Refinements}): all on by default unless set `false`.
+   * Refinements of the 1.0.0-rc.1 engine's rules ({@link Refinements}): on by default unless set `false`, except
+   * `heardOpening`, which `true` turns on.
    */
   refinements?: Refinements;
   /**
@@ -51,11 +60,11 @@ export interface SessionPolicy {
 export type { PronunciationConfig };
 
 /**
- * Refinements of the 1.0.0-rc.1 engine's rules: how it follows a reciter and what it marks. All on by default (set
- * `false` to turn off):
+ * Refinements of the 1.0.0-rc.1 engine's rules: how it follows a reciter and what it marks. On by default (set
+ * `false` to turn off), except `heardOpening`:
  * - Tracker declared-start (memorization): `declaredStart`, `declaredLeadIn`, `declaredMove`, `noLostBeforeLock`,
  *   `passageWindow`.
- * - Tracker lock: `consonantConfirm`, `rivalHold`, `restartNoEntry`.
+ * - Tracker lock: `consonantConfirm`, `rivalHold`, `restartNoEntry`, and `heardOpening` (off by default).
  * - Checker: `omissionDue`.
  *
  * The checker's fields are {@link CheckerRefinements}'s, the tracker's {@link TrackerRefinements}'s.
@@ -147,8 +156,9 @@ export function createEngine(options: EngineOptions): Engine {
     const checkerOptions = {
       phrases,
       policy: {
+        confirmShortOmission: policy.confirmShortOmission,
         countResolved: policy.countSelfCorrections ?? false, confirm: policy.confirm, minConfidence: policy.minConfidence, refinements: policy.refinements,
-        confirmOmission: policy.confirmOmission,
+        confirmOmission: policy.confirmOmission, outOfOrder: policy.outOfOrder, judgeLastWord: policy.judgeLastWord, returnedWord: policy.returnedWord,
       },
       ...(passage && { passage }),
       ...(policy.pronunciation
