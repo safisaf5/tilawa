@@ -29,6 +29,8 @@ LETTER = "\u0621-\u063a\u0641-\u064a"
 # The Complex writes a word-initial alif with letters of its own. With one of the wasl signs it is a hamzat wasl.
 _ALEFS = "\u0870-\u0879"
 _WASL_ALEF = re.compile(f"[{_ALEFS}][\u065c\u06ec\u0888]+|\u0878{FATHA}")
+# The sign says which vowel a reader begins with: a dot below is a kasra, above a fatha, in the middle a damma.
+_START = re.compile(f"^[{_ALEFS}](?:(?P<i>\u065c)|(?P<a>\u06ec)|(?P<u>\u0888))|^(?P<u2>\u0878{FATHA})")
 # U+065C below any other letter is taqlil: the fatha leans towards a kasra.
 _TAQLIL = re.compile(f"(?<![{_ALEFS}{FATHA}])({DAGGER}?)\u065c")
 
@@ -97,6 +99,8 @@ class WarshWord:
     naql: bool = False  # joined to the word before, its opening hamza is not said (only its vowel)
     softened: str = ""  # joined to the word before, its opening hamza is read as this letter (yaa or waw)
     taqlil: int = 0  # how many of its vowels are read with taqlil: the target spelling has no sign for it
+    start: str = ""  # for a hamzat wasl, the vowel (a, i, u) a reader begins with, from the sign on it
+    alone: str = ""  # when a reader stops on it: `said` with the long vowel that is dropped before the article ("fi")
 
 
 def _naql(m: re.Match[str]) -> str:
@@ -168,7 +172,7 @@ def _letters(w: str) -> str:
     w = re.sub(f"^((?:[\u0648\u0641]{FATHA})?\u0623{FATHA}\u0646{FATHA}\u0627)$", r"\1" + "\u06e0", w)
     # Allah after li-, and the relative pronouns, are written with one lam less
     w = re.sub(f"^((?:[\u0648\u0641]{FATHA})?\u0644{SHADDA}?{KASRA})\u0644\u0647", r"\1" + "\u0644" + SHADDA + FATHA + "\u0647", w)
-    w = re.sub(f"({WASL}|^(?:[\u0648\u0641]{FATHA})?\u0644{SHADDA}?{KASRA})\u0644(?=[\u0630\u062a]{KASRA}|\u0630{FATHA}(?:{DAGGER}|\u064a{SUKUN})\u0646)", r"\1" + "\u0644" + SHADDA + FATHA, w)
+    w = re.sub(f"({WASL}|^(?:[\u0648\u0641]{FATHA})?\u0644{SHADDA}?[{KASRA}{FATHA}])\u0644(?=[\u0630\u062a]{KASRA}|\u0630{FATHA}(?:{DAGGER}|\u064a{SUKUN})\u0646)", r"\1" + "\u0644" + SHADDA + FATHA, w)
     return w
 
 
@@ -190,6 +194,11 @@ def _article_naql(w: str) -> str:
     return w
 
 
+def _start(text: str) -> str:
+    m = _START.match(text)
+    return "" if not m or text.startswith("\u0878\u064e\u0634\u0652\u0647") else m.lastgroup[0]  # 43:18: two hamzas, no hamzat wasl
+
+
 def rewrite(words: list[str]) -> list[WarshWord]:
     """Consecutive words of the Complex's text -> one `WarshWord` each."""
     ws = [_letters(w) for w in _hamza_letters(" ".join(words)).split()]
@@ -207,14 +216,17 @@ def rewrite(words: list[str]) -> list[WarshWord]:
         out.append(WarshWord(words[i], ws[i], naql, softened, len(_TAQLIL.findall(words[i]))))
     # What crosses a word boundary
     said = [x.said for x in out]
+    alone = [""] * len(said)
     for i in range(1, len(said)):
         a, b = said[i - 1], said[i]
         # A long vowel is not said before the article, even when naql gives its lam a vowel ("fi l-ardi").
         if re.match(f"{WASL}\u0644[{V}]", b):
-            a = re.sub(f"([{V}])[\u0627\u0649\u064a\u0648]{DAGGER}?(?:\u0627{SILENT})?$", r"\1", a)
+            short = re.sub(f"([{V}])[\u0627\u0649\u064a\u0648]{DAGGER}?(?:\u0627{SILENT})?$", r"\1", a)
+            if short != a:
+                alone[i - 1], a = a, short
         if len(b) > 1 and b[1] == SHADDA:
             a = re.sub(f"\u0646{SUKUN}$", "\u0646", a)
             if b[0] in "\u064a\u0648" and re.search(f"(?:\u0646|[{TANWEEN}]{LOW_MEEM}?[\u0627\u0649]?)$", a):
                 b = b[0] + b[2:]
         said[i - 1], said[i] = a, b
-    return [WarshWord(x.text, s, x.naql, x.softened, x.taqlil) for x, s in zip(out, said)]
+    return [WarshWord(x.text, s, x.naql, x.softened, x.taqlil, _start(x.text), f) for x, s, f in zip(out, said, alone)]

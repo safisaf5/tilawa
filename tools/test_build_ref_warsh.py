@@ -48,6 +48,30 @@ class WarshSounds(unittest.TestCase):
         self.assertEqual(self.ayah("قَالَ", "فَصْلࣱ")[1][1], ["فaصل"])
         self.assertEqual(self.ayah("قَالَ", "يُّوصَلَ")[1][1], ["يūصaɫ", "يūصaل"])
 
+    def test_relative_pronoun_after_la(self) -> None:
+        self.assertEqual(self.ayah("بِإِبْرَٰهِيمَ", "لَلذِينَ", "قَالُواْ")[0][1], "لaلaذīنa")  # 3:67
+
+    def test_long_vowel_comes_back_at_a_stop(self) -> None:
+        said, stop = self.ayah("فِے", "ࡴ۬لَارْضِ")
+        self.assertEqual((said[0], stop[0]), ("فi", ["فī"]))
+        said, stop = self.ayah("تَحْتِهَا", "ࡰ۬لَانْهَٰرُ")
+        self.assertEqual((said[0], stop[0]), ("تaحتiهa", ["تaحتiهā"]))
+        self.assertEqual(self.ayah("يُحْيِۦ", "وَيُمِيتُ")[1][0], ["يuحيī"])  # its yaa belongs to the word
+        self.assertEqual(self.ayah("وَلِيِّۦ", "فِے")[1][0], ["وaلiيī"])
+
+    def test_raa_before_the_article_at_a_stop(self) -> None:
+        said, stop = self.ayah("رَءَا", "ࡰ۬لْقَمَرَ")
+        self.assertEqual((said[0], stop[0]), ("ʀaءa", ["رaءā", "ʀaءā"]))
+        self.assertEqual(self.ayah("وَتَرَى", "ࡰ۬لْجِبَالَ")[1][0], ["وaتaرā", "وaتaʀā"])
+        self.assertEqual(self.ayah("قُرىࣰ", "ظَٰهِرَةࣰ")[1][0], ["قuرā", "قuʀā"])
+        self.assertEqual(self.ayah("ࡲ۬لْفِرَارُ", "إِن")[1][0], ["ءaلفiʀāʀ"])  # 33:16, heavy as when joined
+
+    def test_a_breath_begins_with_the_vowel_of_the_mushaf(self) -> None:
+        begins = {"ࡰٜتَّخَذتُّمُ": "ءiتaخ", "ࡰٜسْتَقَٰمُواْ": "ءiستaق", "ࡸَبْتُلِيَ": "ءuBتuل", "ࡰٜيتُونِے": "ءīتūن", "ࡴ࢈وتُمِنَ": "ءūتuم", "ࡴ۬لْحَمْدُ": "ءaلحaم"}
+        for word, start in begins.items():
+            iso = self.b.ayah(99, 9, ["قَالَ", word])["iso"][1]
+            self.assertTrue(iso[0].startswith(start), (word, iso))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,7 +71,8 @@ def _stopped(said: str) -> str:
     """The spelling of a word a reader stops on, where the phonetizer would keep a sound that is only said when joined."""
     said = re.sub("ن[ۢ]?$", "نْ", said)
     said = re.sub("مُۥٓ?$", "مْ", said)  # the plural meem: 'alayhimu
-    return re.sub("(?<=[^ه])ِ(?:ۦٓ?|ۦَ)$", "ْ", said)  # yaa said only when joined: yasri, akramani, atani
+    # yaa said only when joined: yasri, akramani, atani. Not the one of yuhyi and waliyyi, which is part of the word.
+    return re.sub("(?<!ه)(?<!ي)(?<!يّ)ِ(?:ۦٓ?|ۦَ)$", "ْ", said)
 
 
 def _raa_is_light(units: list[V6Unit], k: int, said: str) -> bool:
@@ -102,6 +103,8 @@ def _raa_is_light(units: list[V6Unit], k: int, said: str) -> bool:
     # A heavy letter or another raa after a long a keeps it heavy: sirat, firaq, dirar.
     if after[0] == "ā" and len(after) > 1 and (after[1] in HEAVY_NEIGHBOURS or (after[1] in "رʀ" and len(after) > 2 and after[2] in OPEN_VOWELS)):
         return False
+    if after[0] == "ā" and len(after) == 2 and re.search("ر[َُ]$", said):
+        return False  # al-firaru, also when the reader stops on it
     return True
 
 
@@ -109,6 +112,27 @@ def _raa_is_light(units: list[V6Unit], k: int, said: str) -> bool:
 _SHARAR = re.compile("شَرَر")
 # A last raa after a letter read with taqlil: an-nar, al-abrar.
 _TAQLIL_THEN_RAA = re.compile("\u065c\u0640?[\u0627\u0670]?\u0631[^\u0621-\u064a]*$")
+
+
+# Before the article a word read with taqlil is plain when joined, and the mushaf shows no sign: ra'a, tara, al-kubra. So
+# are the words that end with a tanween: quran, muftaran. A reader who stops goes back to taqlil (ash-Shatibiyya: "wa-qabla
+# sukunin qif bima fi usulihim"), and the raa is light with it.
+_TAQLIL_AT_A_STOP = re.compile("^(?:وَ)?رَءَا$|ر(?:َ|ًۭ?)ى$")
+# wa-nudhuri, yasri, al-qitri: a last raa taught both ways at a stop.
+_BOTH_AT_A_STOP = re.compile("(?:نُذُرِۦٓ?|يَسْرِۦ|ٱلْقِطْرِ)$")
+
+
+def _raa_at_a_stop(units: list[V6Unit], also: list[tuple[int, str]], word: WarshWord) -> None:
+    said = word.alone or word.said
+    k = max((k for k, u in enumerate(units) if u.code == "ʀ"), default=-1)
+    if k < 0:
+        return
+    if not word.taqlil and _TAQLIL_AT_A_STOP.search(said):
+        u = units[k]
+        units[k] = V6Unit("ر", u.word_idx, u.gem, u.nasal, u.madd, u.qalqalah, 0)
+        also.append((k, "ʀ"))
+    elif _BOTH_AT_A_STOP.search(said):
+        also.append((k, "ر"))
 
 
 def _still_raa_is_light(units: list[V6Unit], k: int, word: WarshWord) -> bool:
@@ -215,6 +239,8 @@ class Builder:
     def _units(self, words: list[WarshWord], sura: int, aya: int, pausal: bool, count: bool = False) -> tuple[list[list[V6Unit]], list[list[tuple[int, str]]]]:
         """Units per word of words said in one breath: the first keeps its hamza, the others lose it to naql."""
         texts = [w.said for w in words]
+        if pausal and words[-1].alone:
+            texts[-1] = words[-1].alone
         for i in range(1, len(texts)):
             if words[i].softened:
                 texts[i] = words[i].softened + texts[i][1:]
@@ -225,6 +251,13 @@ class Builder:
         by: list[list[V6Unit]] = [[] for _ in words]
         for u in flat:
             by[u.word_idx].append(u)
+        if words[0].start and len(by[0]) > 1 and by[0][0].code == "ء":
+            # A breath that begins with a hamzat wasl: the vowel is the one the mushaf shows.
+            hamza, *rest = by[0]
+            if _WASL_THEN_HAMZA.match(texts[0]) and len(rest) > 1 and rest[1].code in "يو":  # itina, utumina
+                by[0] = [hamza, V6Unit(LONG_OF[words[0].start], 0, madd=1), *rest[2:]]
+            elif rest[0].code != words[0].start:
+                by[0] = [hamza, V6Unit(words[0].start, 0), *rest[1:]]
         for i in range(1, len(words)):
             if words[i].naql and by[i] and by[i][0].code == "ء":
                 by[i] = by[i][1:]
@@ -248,6 +281,8 @@ class Builder:
             weighed, extra = _warsh_weight(by[i], w, self.stats if count else None)
             by[i] = _leen_before_hamza(weighed)
             also.append(extra)
+        if pausal:
+            _raa_at_a_stop(by[-1], also[-1], words[-1])
         return by, also
 
     @staticmethod
