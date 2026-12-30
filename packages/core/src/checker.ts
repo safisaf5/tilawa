@@ -2819,7 +2819,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     let d = ayahOf[toWi] - ayahOf[fromWi];
     // A place that started in the ayah before and has only touched the first word of the next ayah is still
     // counted from the ayah the reciter read, so going back two ayahs from there is a correction.
-    if (d < 0 && fromStart >= 0 && fromStart < fromWi && toRef(fromWi).word === 1) d += 1;
+    if (d < 0 && fromStart >= 0 && ayahOf[fromStart] < ayahOf[fromWi] && toRef(fromWi).word < CONTINUOUS_SETTLE_WORDS) d += 1;
     return d <= 1 && d >= -CONTINUOUS_BACK_AYAHS;
   };
 
@@ -2840,6 +2840,21 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
     return x.start !== x.end && y.start !== y.end && ref.slice(x.start, x.end) === ref.slice(y.start, y.end);
   };
 
+  /** Every ayah of `from..to`, or the part of it in there, is written the same in an ayah of `first..until`. */
+  const ayahsEcho = (from: number, to: number, first: number, until: number) => {
+    for (let a = ayahOf[from]; a <= ayahOf[to]; a++) {
+      const start = Math.max(from, ayahFirst[a]);
+      const end = Math.min(to, ayahLast[a]);
+      let found = false;
+      for (let b = Math.max(0, first); b <= until && !found; b++) {
+        found = true;
+        for (let j = start; j <= end && found; j++) found = ayahFirst[b] + j - ayahFirst[a] <= ayahLast[b] && sameWordText(j, ayahFirst[b] + j - ayahFirst[a]);
+      }
+      if (!found) return false;
+    }
+    return true;
+  };
+
   const echoesBefore = (fromStart: number, fromRead: number, toWi: number) => {
     if (fromStart < 0 || fromRead < fromStart || toWi <= 0) return false;
     const count = fromRead - fromStart + 1;
@@ -2855,7 +2870,7 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
             break;
           }
         }
-        if (match) return true;
+        if (match && (k >= CONTINUOUS_SETTLE_WORDS || k === count || ayahsEcho(fromStart, fromRead - k, minAyah, ayahOf[toWi]))) return true;
       }
     }
     return false;
@@ -2868,7 +2883,9 @@ export function createChecker(index: ReferenceIndex, options: CheckerOptions = {
   const correctsFromLookalike = (fromStart: number, fromRead: number, toWi: number) => {
     if (fromStart < 0 || fromRead < fromStart || toWi < 0) return false;
     const first = toRef(fromStart);
-    const count = fromRead - fromStart + 1;
+    let last = fromRead;
+    if (ayahOf[last] > ayahOf[fromStart] && toRef(last).word < CONTINUOUS_SETTLE_WORDS) last = ayahFirst[ayahOf[last]] - 1;
+    const count = last - fromStart + 1;
     if (first.word !== 1 || count < CONTINUOUS_SETTLE_WORDS) return false;
     const target = toRef(toWi);
     for (let ahead = 1; ahead <= CONTINUOUS_BACK_AYAHS; ahead++) {
