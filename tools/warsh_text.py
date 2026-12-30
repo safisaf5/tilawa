@@ -55,6 +55,23 @@ _RARE = (
     ("\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627 \u0647\u064f\u0648\u064e", "\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627\u06e0 \u0647\u064f\u0648\u064e"),
 )
 
+# al-lati, "those who" for women, ten times (4:15, 4:23 three times, 4:34, 4:126, 12:50, 24:58, 33:50 twice). The text
+# writes it like al-lati, "the one who", with no sign for its long a: only the word after it tells them apart.
+_ALLATI = re.compile(
+    f"(?<=\u0644)(?=\u062a{KASRA}\u06d2{MADDA}? (?:"
+    "\u064a\u064e\u0627\u062a\u0650\u064a\u0646\u064e"  # yatina
+    "|\u0623\u064e\u0631\u0652\u0636\u064e\u0639\u0652\u0646\u064e\u0643\u064f\u0645"  # arda'nakum
+    "|\u0641\u0650\u06d2 \u062d\u064f\u062c\u064f\u0648\u0631\u0650\u0643\u064f\u0645"  # fi hujurikum
+    "|\u062f\u064e\u062e\u064e\u0644\u0652\u062a\u064f\u0645"  # dakhaltum
+    "|\u062a\u064e\u062e\u064e\u0627\u0641\u064f\u0648\u0646\u064e"  # takhafuna
+    "|\u0644\u064e\u0627 \u062a\u064f\u0648\u062a\u064f\u0648\u0646\u064e\u0647\u064f\u0646"  # la tutunahunna
+    "|\u0642\u064e\u0637\u0651\u064e\u0639\u0652\u0646\u064e"  # qatta'na
+    "|\u0644\u064e\u0627 \u064a\u064e\u0631\u0652\u062c\u064f\u0648\u0646\u064e"  # la yarjuna
+    "|\u0621\u064e\u0627\u062a\u064e\u064a\u0652\u062a\u064e"  # atayta
+    "|\u0647\u064e\u0627\u062c\u064e\u0631\u0652\u0646\u064e"  # hajarna
+    "))"
+)
+
 # Naql between two words: the first ends with the moved vowel (or a tanween), the second opens with a bare Complex alef,
 # or with alef + dagger alef for hamza + long a. A hamza that is said is always written as a hamza.
 _NAQL = re.compile(
@@ -114,6 +131,7 @@ def _naql(m: re.Match[str]) -> str:
 def _hamza_letters(text: str) -> str:
     for written, read in _RARE:
         text = text.replace(written, read)
+    text = _ALLATI.sub(SHADDA + FATHA + DAGGER, text)
     text = _TAQLIL.sub(FATHA + r"\1", text)
     text = _WASL_ALEF.sub(WASL, text)
     text = _IBDAL.sub(lambda m: m[1] + m[2] + _MARK_IBDAL + ("\u064a" if m[1] == KASRA else "\u0648") + "\u0623", text)

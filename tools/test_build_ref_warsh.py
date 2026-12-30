@@ -51,6 +51,11 @@ class WarshSounds(unittest.TestCase):
     def test_relative_pronoun_after_la(self) -> None:
         self.assertEqual(self.ayah("بِإِبْرَٰهِيمَ", "لَلذِينَ", "قَالُواْ")[0][1], "لaلaذīنa")  # 3:67
 
+    def test_allati_for_women_has_a_long_a(self) -> None:
+        self.assertEqual(self.ayah("ࡲ۬لتِے", "دَخَلْتُم")[0][0][-4:], "لāتī")  # 4:23, "those who"
+        self.assertEqual(self.ayah("وَالتِے", "تَخَافُونَ")[0][0], "وaلāتī")  # 4:34
+        self.assertEqual(self.ayah("ࡲ۬لتِے", "فِے", "ࡴ۬لصُّدُورِ")[0][0][-4:], "لaتī")  # 22:44, "the one that"
+
     def test_long_vowel_comes_back_at_a_stop(self) -> None:
         said, stop = self.ayah("فِے", "ࡴ۬لَارْضِ")
         self.assertEqual((said[0], stop[0]), ("فi", ["فī"]))
