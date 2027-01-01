@@ -24,6 +24,7 @@ import json
 import re
 import sys
 from collections import Counter
+from dataclasses import replace
 from multiprocessing import Pool
 from pathlib import Path
 from typing import Any
@@ -281,6 +282,11 @@ class Builder:
             weighed, extra = _warsh_weight(by[i], w, self.stats if count else None)
             by[i] = _leen_before_hamza(weighed)
             also.append(extra)
+        for i in range(1, len(words)):
+            # unzuri la: the raa takes the kasra of the hamza that naql drops, and any kasra makes it light
+            if words[i].naql and by[i] and by[i][0].code == "i" and by[i - 1] and by[i - 1][-1].code == "ʀ":
+                u = by[i - 1][-1]
+                by[i - 1][-1] = V6Unit("ر", u.word_idx, u.gem, u.nasal, u.madd, u.qalqalah, 0)
         if pausal:
             _raa_at_a_stop(by[-1], also[-1], words[-1])
         return by, also
@@ -300,6 +306,8 @@ class Builder:
             words[0] = WarshWord(raw[0], Aya(sura, 1).get().uthmani_words[0])
             if sura == 42:  # ha-mim and 'ayn-sin-qaf are one ayah in the Madani count
                 words[1] = WarshWord(raw[1], Aya(sura, 2).get().uthmani_words[0])
+            if sura == 29:  # alif-lam-mima ahasiba: the meem takes the vowel of the hamza
+                words[1] = replace(words[1], naql=True)
         n = len(words)
         by, also = self.units(words, sura, aya, True, count=True)
         if (sura, aya) == (36, 1):  # ya-sin wal-qur'an: al-Azraq merges the nun into the waw, with ghunna

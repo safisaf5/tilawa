@@ -56,6 +56,18 @@ class WarshSounds(unittest.TestCase):
         self.assertEqual(self.ayah("وَالتِے", "تَخَافُونَ")[0][0], "وaلāتī")  # 4:34
         self.assertEqual(self.ayah("ࡲ۬لتِے", "فِے", "ࡴ۬لصُّدُورِ")[0][0][-4:], "لaتī")  # 22:44, "the one that"
 
+    def test_raa_takes_the_kasra_of_a_dropped_hamza(self) -> None:
+        said, stop = self.ayah("وَانظُرِ", "ࡴلَىٰ")  # 2:258
+        self.assertEqual((said, stop[0]), (["وaŋظuر", "iلā"], ["وaŋظuʀ"]))  # heavy again when the reader stops
+
+    def test_long_u_of_li_yasuu(self) -> None:
+        self.assertEqual(self.ayah("لِيَسُـُٔواْ", "وُجُوهَكُمْ")[0][0], "لiيaسūءū")  # 17:7
+
+    def test_opening_letters_take_the_vowel_of_the_hamza(self) -> None:
+        x = self.b.ayah(29, 1, ["أَلَٓمِّٓ", "ࡰحَسِبَ"])
+        self.assertTrue(x["p"].endswith("مīمaحaسiB"), x["p"])
+        self.assertEqual(x["waqf"][0], ["ءaلiفلāمīم"])
+
     def test_long_vowel_comes_back_at_a_stop(self) -> None:
         said, stop = self.ayah("فِے", "ࡴ۬لَارْضِ")
         self.assertEqual((said[0], stop[0]), ("فi", ["فī"]))

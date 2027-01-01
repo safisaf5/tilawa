@@ -51,6 +51,8 @@ _RARE = (
     ("\u0628\u0650\u0623\u064e\u064a\u064e\u064a\u0652\u062f", "\u0628\u0650\u0623\u064e\u064a\u0652\u062f"),  # 51:47 bi-aydin: one of the two yaas is not said
     # 33:4, 58:2, 65:4 twice: al-la'i, with a softened hamza and no yaa
     ("\u0644\u065c\u06d2\u0652", "\u0644" + SHADDA + FATHA + DAGGER + MADDA + TATWEEL + HAMZA_ABOVE + KASRA),
+    # 17:7 li-yasu'u: the long u before the hamza has no sign of its own in the text
+    ("\u0644\u0650\u064a\u064e\u0633\u064f\u0640\u0654", "\u0644\u0650\u064a\u064e\u0633\u064f\u06e5\u0653\u0640\u0654"),
     # 18:37 lakinna huwa: "but I", whose last a is only said at a stop
     ("\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627 \u0647\u064f\u0648\u064e", "\u0644\u0651\u064e\u0670\u0643\u0650\u0646\u0651\u064e\u0627\u06e0 \u0647\u064f\u0648\u064e"),
 )
